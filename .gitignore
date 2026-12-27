@@ -1,0 +1,31 @@
+# Secrets & local runtime state
+.env
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.session
+session.json
+
+# Build artifacts
+*.dylib
+*.xcframework/
+*.a
+*.o
+*.exe
+dist/
+build/
+DerivedData/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Temporary test outputs
+*_tmp_*
+*.log
+go/watunnel-client
+go/watunnel-client.exe
+ios/WaTunnelApp/*.xcodeproj/
+ios/WaTunnelApp/*.xcworkspace/
