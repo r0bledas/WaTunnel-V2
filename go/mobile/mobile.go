@@ -7,8 +7,13 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,5 +149,65 @@ func GetPairingStatusJSON() string {
 		return `{"connected":false,"loggedIn":false}`
 	}
 	b, _ := json.Marshal(e.transport.Status())
+	return string(b)
+}
+
+// TestTunnelJSON executes a live 1-RTT HTTP GET through the local WAH2 proxy to httpbin.org/ip
+// and returns JSON {"ok":bool,"status":int,"ms":int64,"body":string,"error":string}.
+func TestTunnelJSON() string {
+	type testRes struct {
+		OK     bool   `json:"ok"`
+		Status int    `json:"status"`
+		MS     int64  `json:"ms"`
+		Body   string `json:"body"`
+		Error  string `json:"error"`
+	}
+	mu.Lock()
+	e := engine
+	mu.Unlock()
+	if e == nil {
+		b, _ := json.Marshal(testRes{OK: false, Error: "tunnel not running"})
+		return string(b)
+	}
+	proxyURL, err := url.Parse("http://" + e.server.Addr())
+	if err != nil {
+		b, _ := json.Marshal(testRes{OK: false, Error: err.Error()})
+		return string(b)
+	}
+	client := &http.Client{
+		Timeout: 25 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			DisableKeepAlives: true,
+		},
+	}
+	target := fmt.Sprintf("http://httpbin.org/ip?ts=%d", time.Now().UnixMilli())
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		b, _ := json.Marshal(testRes{OK: false, Error: err.Error()})
+		return string(b)
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		b, _ := json.Marshal(testRes{OK: false, MS: elapsed, Error: err.Error()})
+		return string(b)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	bodyStr := strings.TrimSpace(string(raw))
+	out := testRes{
+		OK:     resp.StatusCode >= 200 && resp.StatusCode < 300,
+		Status: resp.StatusCode,
+		MS:     elapsed,
+		Body:   bodyStr,
+	}
+	if !out.OK {
+		out.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	b, _ := json.Marshal(out)
 	return string(b)
 }

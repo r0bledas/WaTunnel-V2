@@ -34,6 +34,14 @@ struct AddOnPairingState: Codable {
     var lastError: String = ""
 }
 
+struct AddOnTestResult: Codable {
+    var ok: Bool = false
+    var status: Int = 0
+    var ms: Int64 = 0
+    var body: String = ""
+    var error: String = ""
+}
+
 @MainActor
 final class WaTunnelAddOnController: ObservableObject {
     static let shared = WaTunnelAddOnController()
@@ -53,6 +61,8 @@ final class WaTunnelAddOnController: ObservableObject {
         didSet { UserDefaults.standard.set(phoneNumber, forKey: "WaTunnelV2.phoneNumber") }
     }
     @Published var statusLine = "Idle"
+    @Published var isTesting = false
+    @Published var testResultText = ""
 
     private var timer: Timer?
 
@@ -92,7 +102,37 @@ final class WaTunnelAddOnController: ObservableObject {
         timer = nil
         stats.running = false
         statusLine = "Stopped"
+        testResultText = ""
         setLiveContainerBadge(nil)
+    }
+
+    func testTunnel() {
+        guard stats.running, !isTesting else { return }
+        isTesting = true
+        testResultText = "Testing httpbin.org/ip via WhatsApp..."
+        #if canImport(WaTunnelCore)
+        Task.detached(priority: .userInitiated) {
+            let raw = MobileTestTunnelJSON()
+            await MainActor.run {
+                self.isTesting = false
+                if let data = raw.data(using: .utf8),
+                   let res = try? JSONDecoder().decode(AddOnTestResult.self, from: data) {
+                    if res.ok {
+                        self.testResultText = "OK \(res.status) (\(res.ms) ms)\n\(res.body)"
+                    } else {
+                        let msg = res.error.isEmpty ? "HTTP \(res.status)" : res.error
+                        self.testResultText = "FAIL (\(res.ms) ms): \(msg)"
+                    }
+                } else {
+                    self.testResultText = "FAIL: \(raw)"
+                }
+                self.refresh()
+            }
+        }
+        #else
+        isTesting = false
+        testResultText = "WaTunnelCore.xcframework not linked"
+        #endif
     }
 
     func requestPairCode() {
@@ -230,6 +270,32 @@ struct WaTunnelAddOnView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
+                if controller.stats.running {
+                    Button {
+                        controller.testTunnel()
+                    } label: {
+                        Text(controller.isTesting ? "Testing Tunnel..." : "Test Tunnel (httpbin.org/ip)")
+                            .font(.footnote.monospaced().weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.primary.opacity(0.06))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                            .foregroundStyle(Color.primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .disabled(controller.isTesting)
+
+                    if !controller.testResultText.isEmpty {
+                        Text(controller.testResultText)
+                            .font(.caption.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.primary.opacity(0.05))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.16), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 10) {
                     Text("WHATSAPP LINK")
                         .font(.caption.monospaced())
@@ -253,7 +319,7 @@ struct WaTunnelAddOnView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
                     }
-                    if !controller.pairing.pairCode.isEmpty {
+                    if !controller.pairing.loggedIn && !controller.pairing.pairCode.isEmpty {
                         Button {
                             UIPasteboard.general.string = controller.pairing.pairCode
                         } label: {

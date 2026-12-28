@@ -1,18 +1,52 @@
-// WaProxyHook.m - Pure Objective-C LiveContainer tweak (zero Go/Rust runtime, zero signal conflicts).
+// WaProxyHook.m - Pure Objective-C / C LiveContainer tweak (zero Go/Rust runtime, zero signal conflicts).
 //
-// Redirects guest app NSURLSession + WKWebView (iOS 17+) traffic to a local HTTP/CONNECT proxy
-// (default 127.0.0.1:8080) served by WaTunnelApp / WaTunnelEngine over zero-rated WhatsApp.
+// Phase 3b Universal Traffic Capture for iOS 17+ / LiveContainer Multitask:
+//   1. NSURLSessionConfiguration + WKWebsiteDataStore swizzling -> local HTTP/CONNECT proxy
+//   2. CydiaSubstrate (MSHookFunction, loaded globally by LiveContainer TweakLoader) BSD socket hooks:
+//      - getaddrinfo / freeaddrinfo: instant Fake-IP DNS pool (198.18.0.0/15) so apps work on 0 MB
+//        zero-rated cellular networks where carrier DNS blocks non-WhatsApp domains
+//      - connect / connectx: transparent SOCKS5 (ATYP=0x03 domain or IPv4/IPv6) to 127.0.0.1:8080,
+//        capturing C++ / Meta Proxygen / Fizz / Flutter / Chromium raw TCP sockets while preserving
+//        end-to-end TLS & SSL pinning
+//      - connect / connectx / sendto: block UDP 443 (ECONNREFUSED) so QUIC/HTTP3 (mvfst/Fizz)
+//        instantly falls back to TCP 443 through the tunnel
 //
 // Configuration via NSUserDefaults (optional):
-//   WaProxyEnabled (BOOL, default YES)
-//   WaProxyHost    (NSString, default @"127.0.0.1")
-//   WaProxyPort    (NSInteger, default 8080)
+//   WaProxyEnabled     (BOOL, default YES)
+//   WaProxyHookSockets (BOOL, default YES)
+//   WaProxyHost        (NSString, default @"127.0.0.1")
+//   WaProxyPort        (NSInteger, default 8080)
 
 #import <Foundation/Foundation.h>
 #import <CFNetwork/CFNetwork.h>
 #import <WebKit/WebKit.h>
 #import <Network/Network.h>
 #import <objc/runtime.h>
+
+#import <arpa/inet.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <netdb.h>
+#import <netinet/in.h>
+#import <pthread.h>
+#import <stdint.h>
+#import <stdlib.h>
+#import <string.h>
+#import <strings.h>
+#import <sys/socket.h>
+#import <sys/time.h>
+#import <sys/types.h>
+#import <sys/uio.h>
+#import <unistd.h>
+
+// ---------------------------------------------------------------------------
+// Config helpers (cached C primitives for lock-free/ObjC-free socket hooks)
+// ---------------------------------------------------------------------------
+
+static uint32_t gProxyIPv4Net = 0; // network byte order (default 127.0.0.1)
+static uint16_t gProxyPortHost = 8080;
+static BOOL gSocketHooksActive = NO;
 
 static NSString *WaProxyHost(void) {
     NSString *h = [[NSUserDefaults standardUserDefaults] stringForKey:@"WaProxyHost"];
@@ -31,6 +65,594 @@ static BOOL WaProxyEnabled(void) {
     }
     return [ud boolForKey:@"WaProxyEnabled"];
 }
+
+static BOOL WaProxySocketsEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"WaProxyHookSockets"] == nil) {
+        return YES;
+    }
+    return [ud boolForKey:@"WaProxyHookSockets"];
+}
+
+// ---------------------------------------------------------------------------
+// Fake-IP DNS Table (198.18.0.1 .. 198.18.16.0, RFC 2544 benchmark space)
+// ---------------------------------------------------------------------------
+
+#define WA_FAKE_DNS_SLOTS 4096
+#define WA_FAKE_HOST_MAX 256
+#define WA_FAKE_NET_BASE 0xC6120000u // 198.18.0.0
+#define WA_FAKE_NET_MASK 0xFFFE0000u // 198.18.0.0/15
+
+static pthread_mutex_t gDnsMutex = PTHREAD_MUTEX_INITIALIZER;
+static char gFakeHosts[WA_FAKE_DNS_SLOTS][WA_FAKE_HOST_MAX];
+static uint32_t gFakeUsed = 0;
+static uint32_t gFakeNext = 0;
+
+static BOOL WaIsFakeIPv4Net(uint32_t ipNet) {
+    uint32_t h = ntohl(ipNet);
+    if ((h & WA_FAKE_NET_MASK) != WA_FAKE_NET_BASE) return NO;
+    uint32_t idx = h & 0x0001FFFFu;
+    return (idx >= 1 && idx <= WA_FAKE_DNS_SLOTS);
+}
+
+static uint32_t WaAllocFakeIPv4Net(const char *hostname) {
+    if (!hostname || hostname[0] == '\0') return 0;
+    pthread_mutex_lock(&gDnsMutex);
+    uint32_t limit = gFakeUsed < WA_FAKE_DNS_SLOTS ? gFakeUsed : WA_FAKE_DNS_SLOTS;
+    for (uint32_t i = 0; i < limit; i++) {
+        if (gFakeHosts[i][0] != '\0' && strcasecmp(gFakeHosts[i], hostname) == 0) {
+            uint32_t ip = htonl(WA_FAKE_NET_BASE | (i + 1));
+            pthread_mutex_unlock(&gDnsMutex);
+            return ip;
+        }
+    }
+    uint32_t slot = gFakeNext % WA_FAKE_DNS_SLOTS;
+    gFakeNext = (gFakeNext + 1) % WA_FAKE_DNS_SLOTS;
+    if (gFakeUsed < WA_FAKE_DNS_SLOTS) gFakeUsed++;
+    strlcpy(gFakeHosts[slot], hostname, WA_FAKE_HOST_MAX);
+    uint32_t ip = htonl(WA_FAKE_NET_BASE | (slot + 1));
+    pthread_mutex_unlock(&gDnsMutex);
+    return ip;
+}
+
+static BOOL WaLookupFakeIPv4Net(uint32_t ipNet, char *outHost, size_t outSize) {
+    if (!WaIsFakeIPv4Net(ipNet) || !outHost || outSize == 0) return NO;
+    uint32_t idx = (ntohl(ipNet) & 0x0001FFFFu) - 1;
+    pthread_mutex_lock(&gDnsMutex);
+    BOOL ok = (gFakeHosts[idx][0] != '\0');
+    if (ok) {
+        strlcpy(outHost, gFakeHosts[idx], outSize);
+    }
+    pthread_mutex_unlock(&gDnsMutex);
+    return ok;
+}
+
+static BOOL WaEndsWithDomain(const char *host, const char *suffix) {
+    size_t hlen = strlen(host);
+    size_t slen = strlen(suffix);
+    if (hlen < slen) return NO;
+    if (strcasecmp(host + (hlen - slen), suffix) != 0) return NO;
+    if (hlen == slen) return YES;
+    return host[hlen - slen - 1] == '.';
+}
+
+static BOOL WaShouldSkipHostname(const char *node) {
+    if (!node || node[0] == '\0') return YES;
+    if (strcasecmp(node, "localhost") == 0) return YES;
+    if (WaEndsWithDomain(node, "local") || WaEndsWithDomain(node, "localhost")) return YES;
+    // Keep direct WhatsApp carrier domains excluded so companion apps never loop
+    if (WaEndsWithDomain(node, "whatsapp.net") ||
+        WaEndsWithDomain(node, "whatsapp.com") ||
+        WaEndsWithDomain(node, "wa.me")) {
+        return YES;
+    }
+    // Skip numeric IP literals (already resolved)
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, node, &a4) == 1) return YES;
+    if (inet_pton(AF_INET6, node, &a6) == 1) return YES;
+    return NO;
+}
+
+static uint16_t WaParseServicePort(const char *service) {
+    if (!service || service[0] == '\0') return 0;
+    char *endptr = NULL;
+    long v = strtol(service, &endptr, 10);
+    if (endptr && *endptr == '\0' && v >= 0 && v <= 65535) {
+        return (uint16_t)v;
+    }
+    if (strcasecmp(service, "https") == 0) return 443;
+    if (strcasecmp(service, "http") == 0) return 80;
+    if (strcasecmp(service, "domain") == 0 || strcasecmp(service, "dns") == 0) return 53;
+    if (strcasecmp(service, "imaps") == 0) return 993;
+    if (strcasecmp(service, "smtps") == 0) return 465;
+    struct servent *sv = getservbyname(service, NULL);
+    if (sv) return ntohs((uint16_t)sv->s_port);
+    return 0;
+}
+
+static BOOL WaExtractV4Mapped(const struct sockaddr_in6 *sin6, uint32_t *outIPv4Net) {
+    if (!IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) return NO;
+    if (outIPv4Net) {
+        memcpy(outIPv4Net, &sin6->sin6_addr.s6_addr[12], 4);
+    }
+    return YES;
+}
+
+static BOOL WaIsLocalIPv4Net(uint32_t ipNet) {
+    if (WaIsFakeIPv4Net(ipNet)) return NO; // 198.18.0.0/15 MUST be intercepted
+    uint32_t h = ntohl(ipNet);
+    if (h == 0) return YES;                             // 0.0.0.0
+    if ((h & 0xFF000000u) == 0x7F000000u) return YES;   // 127.0.0.0/8 loopback
+    if ((h & 0xFF000000u) == 0x0A000000u) return YES;   // 10.0.0.0/8 private
+    if ((h & 0xFFF00000u) == 0xAC100000u) return YES;   // 172.16.0.0/12 private
+    if ((h & 0xFFFF0000u) == 0xC0A80000u) return YES;   // 192.168.0.0/16 private
+    if ((h & 0xFFFF0000u) == 0xA9FE0000u) return YES;   // 169.254.0.0/16 link-local
+    if ((h & 0xF0000000u) == 0xE0000000u) return YES;   // 224.0.0.0/4 multicast
+    return NO;
+}
+
+static BOOL WaIsLoopbackOrLocal(const struct sockaddr *sa) {
+    if (!sa) return YES;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        return WaIsLocalIPv4Net(sin->sin_addr.s_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        uint32_t v4 = 0;
+        if (WaExtractV4Mapped(sin6, &v4)) {
+            return WaIsLocalIPv4Net(v4);
+        }
+        if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) ||
+            IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) ||
+            IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) ||
+            IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr)) {
+            return YES;
+        }
+        // Unique local IPv6 fc00::/7
+        if ((sin6->sin6_addr.s6_addr[0] & 0xFE) == 0xFC) return YES;
+        return NO;
+    }
+    return YES; // AF_UNIX, AF_SYSTEM, etc.
+}
+
+static uint16_t WaSockaddrPortHost(const struct sockaddr *sa) {
+    if (!sa) return 0;
+    if (sa->sa_family == AF_INET) {
+        return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+    }
+    if (sa->sa_family == AF_INET6) {
+        return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+    }
+    return 0;
+}
+
+static BOOL WaIsFakeSockaddr(const struct sockaddr *sa) {
+    if (!sa) return NO;
+    if (sa->sa_family == AF_INET) {
+        return WaIsFakeIPv4Net(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        uint32_t v4 = 0;
+        if (WaExtractV4Mapped((const struct sockaddr_in6 *)sa, &v4)) {
+            return WaIsFakeIPv4Net(v4);
+        }
+    }
+    return NO;
+}
+
+// ---------------------------------------------------------------------------
+// Low-level blocking I/O + SOCKS5 client handshake to 127.0.0.1:8080
+// ---------------------------------------------------------------------------
+
+typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+
+static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
+static void (*orig_freeaddrinfo)(struct addrinfo *) = NULL;
+static int (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+static int (*orig_connectx)(int, const sa_endpoints_t *, sae_associd_t, unsigned int,
+                            const struct iovec *, unsigned int, size_t *, sae_connid_t *) = NULL;
+static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+
+static BOOL WaSendAll(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
+        sent += (size_t)n;
+    }
+    return YES;
+}
+
+static BOOL WaRecvAll(int fd, uint8_t *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
+        got += (size_t)n;
+    }
+    return YES;
+}
+
+static int WaConnectViaSocks5(int fd, const struct sockaddr *dst) {
+    if (!orig_connect || !dst) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    uint16_t dstPort = WaSockaddrPortHost(dst);
+    if (dstPort == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Build SOCKS5 CONNECT request packet
+    uint8_t req[300];
+    size_t reqLen = 0;
+    req[0] = 0x05; // VER
+    req[1] = 0x01; // CMD = CONNECT
+    req[2] = 0x00; // RSV
+
+    uint32_t v4Net = 0;
+    BOOL isV4 = NO;
+    if (dst->sa_family == AF_INET) {
+        v4Net = ((const struct sockaddr_in *)dst)->sin_addr.s_addr;
+        isV4 = YES;
+    } else if (dst->sa_family == AF_INET6) {
+        if (WaExtractV4Mapped((const struct sockaddr_in6 *)dst, &v4Net)) {
+            isV4 = YES;
+        }
+    }
+
+    if (isV4) {
+        char domain[WA_FAKE_HOST_MAX];
+        if (WaLookupFakeIPv4Net(v4Net, domain, sizeof(domain))) {
+            size_t dlen = strlen(domain);
+            if (dlen == 0 || dlen > 255) {
+                errno = EINVAL;
+                return -1;
+            }
+            req[3] = 0x03; // ATYP = DOMAINNAME
+            req[4] = (uint8_t)dlen;
+            memcpy(req + 5, domain, dlen);
+            reqLen = 5 + dlen;
+        } else {
+            req[3] = 0x01; // ATYP = IPv4
+            memcpy(req + 4, &v4Net, 4);
+            reqLen = 8;
+        }
+    } else if (dst->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)dst;
+        req[3] = 0x04; // ATYP = IPv6
+        memcpy(req + 4, &sin6->sin6_addr, 16);
+        reqLen = 20;
+    } else {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+    req[reqLen++] = (uint8_t)((dstPort >> 8) & 0xFF);
+    req[reqLen++] = (uint8_t)(dstPort & 0xFF);
+
+    // Save socket state and switch to blocking mode for clean SOCKS5 handshake
+    int origFlags = fcntl(fd, F_GETFL, 0);
+    BOOL wasNonBlock = (origFlags >= 0 && (origFlags & O_NONBLOCK) != 0);
+    if (wasNonBlock) {
+        fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK);
+    }
+
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+
+    struct timeval oldRcv = {0, 0}, oldSnd = {0, 0};
+    socklen_t tvLen = sizeof(oldRcv);
+    BOOL hasOldRcv = (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &oldRcv, &tvLen) == 0);
+    tvLen = sizeof(oldSnd);
+    BOOL hasOldSnd = (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &oldSnd, &tvLen) == 0);
+
+    struct timeval hsTimeout = {25, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hsTimeout, sizeof(hsTimeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hsTimeout, sizeof(hsTimeout));
+
+    // Check socket domain (AF_INET vs AF_INET6 dual-stack) to connect to 127.0.0.1:8080
+    int sockDomain = dst->sa_family;
+    int rc = -1;
+    if (sockDomain == AF_INET6) {
+        int zero = 0;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        struct sockaddr_in6 proxy6;
+        memset(&proxy6, 0, sizeof(proxy6));
+        proxy6.sin6_len = sizeof(proxy6);
+        proxy6.sin6_family = AF_INET6;
+        proxy6.sin6_port = htons(gProxyPortHost);
+        // Use IPv4-mapped ::ffff:127.0.0.1 so it reaches Go's 127.0.0.1 listener on dual-stack sockets
+        proxy6.sin6_addr.s6_addr[10] = 0xFF;
+        proxy6.sin6_addr.s6_addr[11] = 0xFF;
+        memcpy(&proxy6.sin6_addr.s6_addr[12], &gProxyIPv4Net, 4);
+        rc = orig_connect(fd, (const struct sockaddr *)&proxy6, sizeof(proxy6));
+    } else {
+        struct sockaddr_in proxy4;
+        memset(&proxy4, 0, sizeof(proxy4));
+        proxy4.sin_len = sizeof(proxy4);
+        proxy4.sin_family = AF_INET;
+        proxy4.sin_port = htons(gProxyPortHost);
+        proxy4.sin_addr.s_addr = gProxyIPv4Net;
+        rc = orig_connect(fd, (const struct sockaddr *)&proxy4, sizeof(proxy4));
+    }
+
+    int savedErr = errno;
+    if (rc == 0) {
+        // 1. SOCKS5 greeting (no auth)
+        static const uint8_t greet[3] = {0x05, 0x01, 0x00};
+        uint8_t greetResp[2] = {0, 0};
+        BOOL ok = WaSendAll(fd, greet, sizeof(greet)) &&
+                  WaRecvAll(fd, greetResp, sizeof(greetResp)) &&
+                  greetResp[0] == 0x05 && greetResp[1] == 0x00;
+
+        // 2. SOCKS5 CONNECT request + reply
+        if (ok) {
+            uint8_t repHdr[4] = {0, 0, 0, 0};
+            ok = WaSendAll(fd, req, reqLen) &&
+                 WaRecvAll(fd, repHdr, sizeof(repHdr)) &&
+                 repHdr[0] == 0x05 && repHdr[1] == 0x00;
+            if (ok) {
+                uint8_t drain[260];
+                if (repHdr[3] == 0x01) {
+                    ok = WaRecvAll(fd, drain, 6);
+                } else if (repHdr[3] == 0x04) {
+                    ok = WaRecvAll(fd, drain, 18);
+                } else if (repHdr[3] == 0x03) {
+                    uint8_t dlen = 0;
+                    ok = WaRecvAll(fd, &dlen, 1) && WaRecvAll(fd, drain, (size_t)dlen + 2);
+                } else {
+                    ok = NO;
+                }
+            }
+        }
+        if (!ok) {
+            rc = -1;
+            savedErr = ECONNREFUSED;
+        }
+    }
+
+    // Restore original timeouts and O_NONBLOCK flag
+    if (hasOldRcv) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &oldRcv, sizeof(oldRcv));
+    if (hasOldSnd) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &oldSnd, sizeof(oldSnd));
+    if (wasNonBlock) {
+        fcntl(fd, F_SETFL, origFlags);
+    }
+
+    if (rc != 0) {
+        errno = savedErr;
+    }
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// CydiaSubstrate Hook Implementations
+// ---------------------------------------------------------------------------
+
+static int hook_getaddrinfo(const char *node, const char *service,
+                            const struct addrinfo *hints, struct addrinfo **res) {
+    if (!orig_getaddrinfo) return EAI_FAIL;
+    if (!gSocketHooksActive || !res) {
+        return orig_getaddrinfo(node, service, hints, res);
+    }
+    if (hints && (hints->ai_flags & AI_NUMERICHOST)) {
+        return orig_getaddrinfo(node, service, hints, res);
+    }
+    if (WaShouldSkipHostname(node)) {
+        return orig_getaddrinfo(node, service, hints, res);
+    }
+
+    BOOL wantV4Mapped6 = NO;
+    if (hints && hints->ai_family == AF_INET6) {
+        if (hints->ai_flags & AI_V4MAPPED) {
+            wantV4Mapped6 = YES;
+        } else {
+            // Force Happy Eyeballs / dual-stack callers onto our instant Fake-IPv4 path
+            return EAI_NONAME;
+        }
+    } else if (hints && hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET) {
+        return orig_getaddrinfo(node, service, hints, res);
+    }
+
+    uint32_t fakeIPNet = WaAllocFakeIPv4Net(node);
+    if (fakeIPNet == 0) {
+        return orig_getaddrinfo(node, service, hints, res);
+    }
+
+    uint16_t port = WaParseServicePort(service);
+    int socktype = (hints && hints->ai_socktype != 0) ? hints->ai_socktype : SOCK_STREAM;
+    int proto = (hints && hints->ai_protocol != 0)
+                    ? hints->ai_protocol
+                    : ((socktype == SOCK_DGRAM) ? IPPROTO_UDP : IPPROTO_TCP);
+
+    if (wantV4Mapped6) {
+        size_t total = sizeof(struct addrinfo) + sizeof(struct sockaddr_in6);
+        struct addrinfo *ai = (struct addrinfo *)calloc(1, total);
+        if (!ai) return EAI_MEMORY;
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)(ai + 1);
+        sin6->sin6_len = sizeof(struct sockaddr_in6);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sin6->sin6_addr.s6_addr[10] = 0xFF;
+        sin6->sin6_addr.s6_addr[11] = 0xFF;
+        memcpy(&sin6->sin6_addr.s6_addr[12], &fakeIPNet, 4);
+
+        ai->ai_family = AF_INET6;
+        ai->ai_socktype = socktype;
+        ai->ai_protocol = proto;
+        ai->ai_addrlen = sizeof(struct sockaddr_in6);
+        ai->ai_addr = (struct sockaddr *)sin6;
+        ai->ai_next = NULL;
+        *res = ai;
+        return 0;
+    }
+
+    size_t total = sizeof(struct addrinfo) + sizeof(struct sockaddr_in);
+    struct addrinfo *ai = (struct addrinfo *)calloc(1, total);
+    if (!ai) return EAI_MEMORY;
+    struct sockaddr_in *sin = (struct sockaddr_in *)(ai + 1);
+    sin->sin_len = sizeof(struct sockaddr_in);
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port);
+    sin->sin_addr.s_addr = fakeIPNet;
+
+    ai->ai_family = AF_INET;
+    ai->ai_socktype = socktype;
+    ai->ai_protocol = proto;
+    ai->ai_addrlen = sizeof(struct sockaddr_in);
+    ai->ai_addr = (struct sockaddr *)sin;
+    ai->ai_next = NULL;
+    *res = ai;
+    return 0;
+}
+
+static void hook_freeaddrinfo(struct addrinfo *res) {
+    if (!res) return;
+    if ((void *)res->ai_addr == (void *)(res + 1) && WaIsFakeSockaddr(res->ai_addr)) {
+        free(res);
+        return;
+    }
+    if (orig_freeaddrinfo) {
+        orig_freeaddrinfo(res);
+    }
+}
+
+static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!orig_connect) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!gSocketHooksActive || !addr || WaIsLoopbackOrLocal(addr)) {
+        return orig_connect(fd, addr, len);
+    }
+
+    int stype = 0;
+    socklen_t slen = sizeof(stype);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0) {
+        return orig_connect(fd, addr, len);
+    }
+
+    if (stype == SOCK_DGRAM) {
+        if (WaSockaddrPortHost(addr) == 443) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+        return orig_connect(fd, addr, len);
+    }
+
+    if (stype == SOCK_STREAM) {
+        return WaConnectViaSocks5(fd, addr);
+    }
+    return orig_connect(fd, addr, len);
+}
+
+static int hook_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t associd,
+                         unsigned int flags, const struct iovec *iov, unsigned int iovcnt,
+                         size_t *len, sae_connid_t *connid) {
+    if (!orig_connectx) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (!gSocketHooksActive || !endpoints || !endpoints->sae_dstaddr ||
+        endpoints->sae_dstaddrlen == 0 || WaIsLoopbackOrLocal(endpoints->sae_dstaddr)) {
+        return orig_connectx(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    int stype = 0;
+    socklen_t slen = sizeof(stype);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0) {
+        return orig_connectx(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    if (stype == SOCK_DGRAM) {
+        if (WaSockaddrPortHost(endpoints->sae_dstaddr) == 443) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+        return orig_connectx(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    if (stype == SOCK_STREAM) {
+        int rc = WaConnectViaSocks5(fd, endpoints->sae_dstaddr);
+        if (rc != 0) return rc;
+        if (connid) *connid = 1;
+        if (iov && iovcnt > 0) {
+            ssize_t written = writev(fd, iov, (int)iovcnt);
+            if (len) {
+                *len = (written > 0) ? (size_t)written : 0;
+            }
+        } else if (len) {
+            *len = 0;
+        }
+        return 0;
+    }
+
+    return orig_connectx(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+}
+
+static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
+                           const struct sockaddr *dest_addr, socklen_t addrlen) {
+    if (!orig_sendto) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (gSocketHooksActive && dest_addr && !WaIsLoopbackOrLocal(dest_addr) &&
+        WaSockaddrPortHost(dest_addr) == 443) {
+        int stype = 0;
+        socklen_t slen = sizeof(stype);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+    }
+    return orig_sendto(fd, buf, len, flags, dest_addr, addrlen);
+}
+
+static BOOL WaInstallSocketHooks(void) {
+    MSHookFunction_t hookFn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (!hookFn) {
+        NSLog(@"[WaProxyHook] MSHookFunction not found (CydiaSubstrate absent); ObjC hooks only");
+        return NO;
+    }
+
+    void *symGetAddrInfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
+    void *symFreeAddrInfo = dlsym(RTLD_DEFAULT, "freeaddrinfo");
+    void *symConnect = dlsym(RTLD_DEFAULT, "connect");
+    void *symConnectx = dlsym(RTLD_DEFAULT, "connectx");
+    void *symSendto = dlsym(RTLD_DEFAULT, "sendto");
+
+    if (symGetAddrInfo && symFreeAddrInfo) {
+        hookFn(symGetAddrInfo, (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo);
+        hookFn(symFreeAddrInfo, (void *)hook_freeaddrinfo, (void **)&orig_freeaddrinfo);
+    }
+    if (symConnect) {
+        hookFn(symConnect, (void *)hook_connect, (void **)&orig_connect);
+    }
+    if (symConnectx) {
+        hookFn(symConnectx, (void *)hook_connectx, (void **)&orig_connectx);
+    }
+    if (symSendto) {
+        hookFn(symSendto, (void *)hook_sendto, (void **)&orig_sendto);
+    }
+
+    gSocketHooksActive = (orig_connect != NULL);
+    return gSocketHooksActive;
+}
+
+// ---------------------------------------------------------------------------
+// High-level NSURLSession + WKWebView Swizzling
+// ---------------------------------------------------------------------------
 
 static NSDictionary *WaBuildProxyDict(void) {
     NSString *host = WaProxyHost();
@@ -146,10 +768,25 @@ static void WaSwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
 __attribute__((constructor))
 static void WaProxyHookInit(void) {
     @autoreleasepool {
+        // Safety guard: never hook the LiveContainer host UI process hosting WaTunnelAddOn
+        if (NSClassFromString(@"WaTunnelAddOnBridge") != nil) {
+            NSLog(@"[WaProxyHook] Skipping host LiveContainer/WaTunnelAddOn process");
+            return;
+        }
         if (!WaProxyEnabled()) {
             NSLog(@"[WaProxyHook] Disabled via NSUserDefaults");
             return;
         }
+
+        NSString *host = WaProxyHost();
+        gProxyPortHost = (uint16_t)WaProxyPort();
+        struct in_addr parsed;
+        if (inet_pton(AF_INET, host.UTF8String, &parsed) == 1) {
+            gProxyIPv4Net = parsed.s_addr;
+        } else {
+            gProxyIPv4Net = htonl(INADDR_LOOPBACK);
+        }
+
         WaSwizzleClassMethod(NSURLSessionConfiguration.class,
                              @selector(defaultSessionConfiguration),
                              @selector(wa_defaultSessionConfiguration));
@@ -162,7 +799,13 @@ static void WaProxyHookInit(void) {
         WaSwizzleClassMethod(WKWebsiteDataStore.class,
                              @selector(nonPersistentDataStore),
                              @selector(wa_nonPersistentDataStore));
-        NSLog(@"[WaProxyHook] Active -> %@:%ld (QUIC/HTTP3 disabled, WhatsApp domains excluded)",
-              WaProxyHost(), (long)WaProxyPort());
+
+        BOOL sockOK = NO;
+        if (WaProxySocketsEnabled()) {
+            sockOK = WaInstallSocketHooks();
+        }
+
+        NSLog(@"[WaProxyHook] Active -> %@:%u (ObjC=YES, BSD-SOCKS5+FakeDNS=%@, QUIC-blocked=YES)",
+              host, (unsigned)gProxyPortHost, sockOK ? @"YES" : @"NO");
     }
 }

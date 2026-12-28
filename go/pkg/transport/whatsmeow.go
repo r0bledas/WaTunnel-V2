@@ -2,11 +2,14 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -37,12 +40,13 @@ type WhatsmeowTransport struct {
 	targetJID types.JID
 	rawTarget string
 
-	mu       sync.Mutex
-	recvFn   func(kind, text string, doc []byte)
-	pairCode string
-	lastErr  string
-	seenIDs  map[string]struct{}
-	seenList []string
+	mu         sync.Mutex
+	recvFn     func(kind, text string, doc []byte)
+	pairCode   string
+	lastErr    string
+	seenIDs    map[string]struct{}
+	seenList   []string
+	sentHashes map[string]time.Time
 }
 
 // NewWhatsmeowTransport initializes the SQLite session store and WhatsApp client under dbDir.
@@ -63,9 +67,10 @@ func NewWhatsmeowTransport(ctx context.Context, dbDir, targetJIDStr string) (*Wh
 	cli := whatsmeow.NewClient(deviceStore, waLog.Noop)
 
 	t := &WhatsmeowTransport{
-		client:    cli,
-		rawTarget: strings.TrimSpace(targetJIDStr),
-		seenIDs:   make(map[string]struct{}),
+		client:     cli,
+		rawTarget:  strings.TrimSpace(targetJIDStr),
+		seenIDs:    make(map[string]struct{}),
+		sentHashes: make(map[string]time.Time),
 	}
 	if t.rawTarget != "" {
 		if jid, err := types.ParseJID(t.rawTarget); err == nil {
@@ -160,14 +165,52 @@ func (t *WhatsmeowTransport) resolvedTarget() (types.JID, error) {
 	return types.EmptyJID, fmt.Errorf("no target JID configured and client not logged in")
 }
 
+func (t *WhatsmeowTransport) recordSentHash(data []byte) {
+	sum := sha256.Sum256(data)
+	key := hex.EncodeToString(sum[:])
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sentHashes[key] = now
+	if len(t.sentHashes) > 512 {
+		cutoff := now.Add(-120 * time.Second)
+		for k, ts := range t.sentHashes {
+			if ts.Before(cutoff) {
+				delete(t.sentHashes, k)
+			}
+		}
+	}
+}
+
+func (t *WhatsmeowTransport) isSentEcho(data []byte) bool {
+	sum := sha256.Sum256(data)
+	key := hex.EncodeToString(sum[:])
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ts, ok := t.sentHashes[key]
+	if !ok {
+		return false
+	}
+	if time.Since(ts) > 120*time.Second {
+		delete(t.sentHashes, key)
+		return false
+	}
+	return true
+}
+
 // SendText sends an inline WAH2 text frame ("W2:<b64url>").
 func (t *WhatsmeowTransport) SendText(text string) error {
 	dest, err := t.resolvedTarget()
 	if err != nil {
 		return err
 	}
-	msg := &waE2E.Message{Conversation: proto.String(text)}
-	_, err = t.client.SendMessage(context.Background(), dest, msg)
+	clean := strings.TrimSpace(text)
+	t.recordSentHash([]byte(clean))
+	msg := &waE2E.Message{Conversation: proto.String(clean)}
+	resp, err := t.client.SendMessage(context.Background(), dest, msg)
+	if err == nil && resp.ID != "" {
+		t.markSeen(resp.ID)
+	}
 	return err
 }
 
@@ -177,6 +220,7 @@ func (t *WhatsmeowTransport) SendDoc(data []byte, filename string) error {
 	if err != nil {
 		return err
 	}
+	t.recordSentHash(data)
 	up, err := t.client.Upload(context.Background(), data, whatsmeow.MediaDocument)
 	if err != nil {
 		return fmt.Errorf("media upload: %w", err)
@@ -195,7 +239,10 @@ func (t *WhatsmeowTransport) SendDoc(data []byte, filename string) error {
 			Caption:       proto.String(wah2.DocCaption),
 		},
 	}
-	_, err = t.client.SendMessage(context.Background(), dest, msg)
+	resp, err := t.client.SendMessage(context.Background(), dest, msg)
+	if err == nil && resp.ID != "" {
+		t.markSeen(resp.ID)
+	}
 	return err
 }
 
@@ -226,11 +273,24 @@ func (t *WhatsmeowTransport) handleEvent(evt any) {
 	if !t.markSeen(msgEvt.Info.ID) {
 		return
 	}
-	// Restrict inbound packets to the configured target group JID or own self-chat
+	// Restrict inbound packets to the configured target group JID or own self-chat (PN or LID).
 	if dest, err := t.resolvedTarget(); err == nil {
 		chat := msgEvt.Info.Chat.ToNonAD()
-		if chat != dest.ToNonAD() {
-			return
+		if t.rawTarget != "" {
+			if chat != dest.ToNonAD() {
+				return
+			}
+		} else {
+			if msgEvt.Info.IsGroup {
+				return
+			}
+			ownLID := t.client.Store.LID.ToNonAD()
+			samePN := chat == dest.ToNonAD()
+			sameLID := !ownLID.IsEmpty() && chat == ownLID
+			selfHidden := msgEvt.Info.IsFromMe && chat.Server == types.HiddenUserServer
+			if !samePN && !sameLID && !selfHidden {
+				return
+			}
 		}
 	}
 
@@ -241,6 +301,9 @@ func (t *WhatsmeowTransport) handleEvent(evt any) {
 			t.mu.Lock()
 			t.lastErr = "download: " + err.Error()
 			t.mu.Unlock()
+			return
+		}
+		if t.isSentEcho(blob) {
 			return
 		}
 		t.mu.Lock()
@@ -257,6 +320,9 @@ func (t *WhatsmeowTransport) handleEvent(evt any) {
 		text = strings.TrimSpace(m.GetExtendedTextMessage().GetText())
 	}
 	if strings.HasPrefix(text, wah2.InlinePrefix) {
+		if t.isSentEcho([]byte(text)) {
+			return
+		}
 		t.mu.Lock()
 		fn := t.recvFn
 		t.mu.Unlock()
