@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -154,6 +155,7 @@ class ExitNodeV2:
         self._coalescers: Dict[str, wah2.CoalesceQueue] = {}
         self._seen_ids: List[str] = []
         self._seen_set = set()
+        self._sent_hashes: Dict[str, float] = {}
         self._interactive_ms = interactive_ms
         self._bulk_ms = bulk_ms
         self._opener = urllib.request.build_opener(_NoRedirectHandler)
@@ -207,6 +209,12 @@ class ExitNodeV2:
         kind, packed = wah2.pack_transport(wire)
         if not self.pacer.wait(self._stop):
             return
+        wire_hash = hashlib.sha256(wire).hexdigest()
+        now = time.time()
+        with self._lock:
+            self._sent_hashes[wire_hash] = now + 120.0
+            if len(self._sent_hashes) > 512:
+                self._sent_hashes = {k: v for k, v in self._sent_hashes.items() if v > now}
         try:
             if kind == "text":
                 self.send_text_fn(chat_id, packed)  # type: ignore[arg-type]
@@ -240,6 +248,11 @@ class ExitNodeV2:
             return
         try:
             wire = wah2.unpack_transport(kind, data)
+            wire_hash = hashlib.sha256(wire).hexdigest()
+            with self._lock:
+                exp = self._sent_hashes.get(wire_hash)
+                if exp and exp > time.time():
+                    return
             frame = self.codec.decode(wire)
             frames = self.codec.decode_batch(frame)
         except Exception as exc:
@@ -440,6 +453,8 @@ def _make_waha_senders(waha_url: str, api_key: str, session: str):
 
 
 def run_server() -> None:
+    _load_dotenv(os.path.join(ROOT, ".env"))
+    _load_dotenv(os.path.join(os.path.dirname(ROOT), ".env"))
     _load_dotenv()
     waha_url = os.environ.get("WAHA_URL", "http://localhost:3001")
     api_key = os.environ.get("WAHA_API_KEY", "")
