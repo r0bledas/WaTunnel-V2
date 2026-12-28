@@ -1,15 +1,15 @@
 // WaProxyHook.m - Pure Objective-C / C LiveContainer tweak (zero Go/Rust runtime, zero signal conflicts).
 //
-// Phase 3b Universal Traffic Capture for iOS 17+ / LiveContainer Multitask:
+// Phase 3b Universal Traffic Capture for iOS 17+ / LiveContainer Multitask (100% JIT-Less safe):
 //   1. NSURLSessionConfiguration + WKWebsiteDataStore swizzling -> local HTTP/CONNECT proxy
-//   2. CydiaSubstrate (MSHookFunction, loaded globally by LiveContainer TweakLoader) BSD socket hooks:
-//      - getaddrinfo / freeaddrinfo: instant Fake-IP DNS pool (198.18.0.0/15) so apps work on 0 MB
-//        zero-rated cellular networks where carrier DNS blocks non-WhatsApp domains
+//   2. JIT-Less Mach-O GOT symbol pointer rebinding (never patches executable __TEXT pages!):
+//      - Uses LiveContainer's litehook_rebind_symbol if exported, else TPRO/VM_PROT_COPY-safe
+//        __DATA/__DATA_CONST GOT scanner (scoped strictly to guest app & its embedded frameworks,
+//        skipping /System/, /usr/lib/, LiveContainer, and WaProxyHook itself)
+//      - getaddrinfo / freeaddrinfo: instant Fake-IP DNS pool (198.18.0.0/15) for 0 MB cellular DNS
 //      - connect / connectx: transparent SOCKS5 (ATYP=0x03 domain or IPv4/IPv6) to 127.0.0.1:8080,
-//        capturing C++ / Meta Proxygen / Fizz / Flutter / Chromium raw TCP sockets while preserving
-//        end-to-end TLS & SSL pinning
-//      - connect / connectx / sendto: block UDP 443 (ECONNREFUSED) so QUIC/HTTP3 (mvfst/Fizz)
-//        instantly falls back to TCP 443 through the tunnel
+//        capturing C++ / Meta Proxygen / Fizz / Flutter / Chromium raw TCP sockets
+//      - connect / connectx / sendto: block UDP 443 (ECONNREFUSED) so QUIC/HTTP3 falls back to TCP
 //
 // Configuration via NSUserDefaults (optional):
 //   WaProxyEnabled     (BOOL, default YES)
@@ -27,9 +27,14 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <mach-o/getsect.h>
+#import <mach-o/loader.h>
 #import <netdb.h>
 #import <netinet/in.h>
 #import <pthread.h>
+#import <stdbool.h>
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
@@ -39,6 +44,10 @@
 #import <sys/types.h>
 #import <sys/uio.h>
 #import <unistd.h>
+
+#if __has_include(<ptrauth.h>)
+#import <ptrauth.h>
+#endif
 
 // ---------------------------------------------------------------------------
 // Config helpers (cached C primitives for lock-free/ObjC-free socket hooks)
@@ -246,7 +255,10 @@ static BOOL WaIsFakeSockaddr(const struct sockaddr *sa) {
 // Low-level blocking I/O + SOCKS5 client handshake to 127.0.0.1:8080
 // ---------------------------------------------------------------------------
 
-typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+typedef void (*litehook_rebind_symbol_t)(const struct mach_header_64 *targetHeader,
+                                         void *replacee,
+                                         void *replacement,
+                                         bool (*exceptionFilter)(const struct mach_header_64 *header));
 
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
 static void (*orig_freeaddrinfo)(struct addrinfo *) = NULL;
@@ -619,35 +631,176 @@ static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
     return orig_sendto(fd, buf, len, flags, dest_addr, addrlen);
 }
 
+// ---------------------------------------------------------------------------
+// JIT-Less Mach-O GOT Rebinding (zero __TEXT writes, safe on iOS 17-26)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    void *origPtr;
+    void *hookPtr;
+} WaRebindEntry;
+
+static const struct mach_header_64 *gSelfHeader = NULL;
+static WaRebindEntry gFallbackRebinds[8];
+static size_t gFallbackRebindCount = 0;
+
+typedef bool (*tpro_supported_t)(void);
+typedef void (*tpro_toggle_t)(void);
+static tpro_supported_t gTproSupported = NULL;
+static tpro_toggle_t gTproToRW = NULL;
+static tpro_toggle_t gTproToRO = NULL;
+
+static void *WaStripCodePtr(void *p) {
+#if __has_feature(ptrauth_calls)
+    return p ? ptrauth_strip(p, ptrauth_key_asia) : NULL;
+#else
+    return p;
+#endif
+}
+
+static bool WaShouldRebindImage(const struct mach_header_64 *mh) {
+    if (!mh || mh == gSelfHeader) return false;
+    Dl_info info;
+    if (dladdr(mh, &info) == 0 || !info.dli_fname) return false;
+    const char *path = info.dli_fname;
+    // Never touch dyld shared cache or Apple system frameworks (handled cleanly by ObjC swizzle)
+    if (strncmp(path, "/System/", 8) == 0 ||
+        strncmp(path, "/usr/lib/", 9) == 0 ||
+        strncmp(path, "/Library/Apple/", 15) == 0) {
+        return false;
+    }
+    // Never touch WaProxyHook, WaTunnelAddOn, LiveContainer, LiveProcess, TweakLoader, Substrate
+    if (strstr(path, "WaProxyHook") != NULL ||
+        strstr(path, "WaTunnelAddOn") != NULL ||
+        strstr(path, "TweakLoader") != NULL ||
+        strstr(path, "CydiaSubstrate") != NULL ||
+        strstr(path, "LiveContainer") != NULL ||
+        strstr(path, "LiveProcess") != NULL) {
+        return false;
+    }
+    return true;
+}
+
+static void WaRebindSection(const struct mach_header_64 *mh,
+                            const char *segname,
+                            const char *sectname,
+                            bool isAuthGot) {
+    (void)isAuthGot;
+    unsigned long secSize = 0;
+    uint8_t *secData = getsectiondata(mh, segname, sectname, &secSize);
+    if (!secData || secSize < sizeof(void *)) return;
+
+    void **slots = (void **)secData;
+    size_t count = secSize / sizeof(void *);
+    vm_size_t pageSize = (vm_size_t)sysconf(_SC_PAGESIZE);
+    if (pageSize == 0) pageSize = 16384;
+
+    for (size_t i = 0; i < count; i++) {
+        void *rawCur = slots[i];
+        if (!rawCur) continue;
+        void *cur = WaStripCodePtr(rawCur);
+
+        for (size_t r = 0; r < gFallbackRebindCount; r++) {
+            if (cur == gFallbackRebinds[r].origPtr) {
+                vm_address_t page = ((vm_address_t)&slots[i]) & ~(pageSize - 1);
+                bool toggledTpro = false;
+                if (gTproSupported && gTproToRW && gTproToRO && gTproSupported()) {
+                    gTproToRW();
+                    toggledTpro = true;
+                }
+                kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, FALSE,
+                                              VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (kr == KERN_SUCCESS) {
+                    void *rep = gFallbackRebinds[r].hookPtr;
+#if __has_feature(ptrauth_calls)
+                    if (isAuthGot) {
+                        void *stripped = ptrauth_strip(rep, ptrauth_key_asia);
+                        rep = ptrauth_sign_unauthenticated(stripped, ptrauth_key_asia, &slots[i]);
+                    }
+#endif
+                    slots[i] = rep;
+                }
+                if (toggledTpro) {
+                    gTproToRO();
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void WaApplyFallbackToImage(const struct mach_header *header, intptr_t slide) {
+    (void)slide;
+    if (!header || header->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    if (!WaShouldRebindImage(mh)) return;
+
+    WaRebindSection(mh, "__DATA", "__la_symbol_ptr", false);
+    WaRebindSection(mh, "__DATA", "__nl_symbol_ptr", false);
+    WaRebindSection(mh, "__DATA", "__got", false);
+    WaRebindSection(mh, "__DATA_CONST", "__got", false);
+    WaRebindSection(mh, "__DATA_CONST", "__auth_got", true);
+    WaRebindSection(mh, "__AUTH_CONST", "__auth_got", true);
+}
+
 static BOOL WaInstallSocketHooks(void) {
-    MSHookFunction_t hookFn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (!hookFn) {
-        NSLog(@"[WaProxyHook] MSHookFunction not found (CydiaSubstrate absent); ObjC hooks only");
+    Dl_info selfInfo;
+    if (dladdr((const void *)WaInstallSocketHooks, &selfInfo) != 0 && selfInfo.dli_fbase) {
+        gSelfHeader = (const struct mach_header_64 *)selfInfo.dli_fbase;
+    }
+
+    orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
+    orig_freeaddrinfo = (void (*)(struct addrinfo *))dlsym(RTLD_DEFAULT, "freeaddrinfo");
+    orig_connect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect");
+    orig_connectx = (int (*)(int, const sa_endpoints_t *, sae_associd_t, unsigned int,
+                             const struct iovec *, unsigned int, size_t *, sae_connid_t *))dlsym(RTLD_DEFAULT, "connectx");
+    orig_sendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "sendto");
+
+    if (!orig_connect) {
         return NO;
     }
 
-    void *symGetAddrInfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
-    void *symFreeAddrInfo = dlsym(RTLD_DEFAULT, "freeaddrinfo");
-    void *symConnect = dlsym(RTLD_DEFAULT, "connect");
-    void *symConnectx = dlsym(RTLD_DEFAULT, "connectx");
-    void *symSendto = dlsym(RTLD_DEFAULT, "sendto");
+    // Prefer LiveContainer's built-in JIT-Less litehook_rebind_symbol when exported
+    litehook_rebind_symbol_t rebindFn = (litehook_rebind_symbol_t)dlsym(RTLD_DEFAULT, "litehook_rebind_symbol");
+    if (rebindFn) {
+        if (orig_getaddrinfo && orig_freeaddrinfo) {
+            rebindFn(NULL, (void *)orig_getaddrinfo, (void *)hook_getaddrinfo, WaShouldRebindImage);
+            rebindFn(NULL, (void *)orig_freeaddrinfo, (void *)hook_freeaddrinfo, WaShouldRebindImage);
+        }
+        rebindFn(NULL, (void *)orig_connect, (void *)hook_connect, WaShouldRebindImage);
+        if (orig_connectx) {
+            rebindFn(NULL, (void *)orig_connectx, (void *)hook_connectx, WaShouldRebindImage);
+        }
+        if (orig_sendto) {
+            rebindFn(NULL, (void *)orig_sendto, (void *)hook_sendto, WaShouldRebindImage);
+        }
+        gSocketHooksActive = YES;
+        NSLog(@"[WaProxyHook] Installed JIT-Less socket hooks via litehook_rebind_symbol");
+        return YES;
+    }
 
-    if (symGetAddrInfo && symFreeAddrInfo) {
-        hookFn(symGetAddrInfo, (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo);
-        hookFn(symFreeAddrInfo, (void *)hook_freeaddrinfo, (void **)&orig_freeaddrinfo);
+    // Self-contained JIT-Less GOT rebinding fallback (strictly guest images, never __TEXT)
+    gTproSupported = (tpro_supported_t)dlsym(RTLD_DEFAULT, "os_tpro_is_supported");
+    gTproToRW = (tpro_toggle_t)dlsym(RTLD_DEFAULT, "os_thread_self_restrict_tpro_to_rw");
+    gTproToRO = (tpro_toggle_t)dlsym(RTLD_DEFAULT, "os_thread_self_restrict_tpro_to_ro");
+
+    gFallbackRebindCount = 0;
+    if (orig_getaddrinfo && orig_freeaddrinfo) {
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_getaddrinfo), (void *)hook_getaddrinfo };
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_freeaddrinfo), (void *)hook_freeaddrinfo };
     }
-    if (symConnect) {
-        hookFn(symConnect, (void *)hook_connect, (void **)&orig_connect);
+    gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_connect), (void *)hook_connect };
+    if (orig_connectx) {
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_connectx), (void *)hook_connectx };
     }
-    if (symConnectx) {
-        hookFn(symConnectx, (void *)hook_connectx, (void **)&orig_connectx);
-    }
-    if (symSendto) {
-        hookFn(symSendto, (void *)hook_sendto, (void **)&orig_sendto);
+    if (orig_sendto) {
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_sendto), (void *)hook_sendto };
     }
 
-    gSocketHooksActive = (orig_connect != NULL);
-    return gSocketHooksActive;
+    gSocketHooksActive = YES;
+    _dyld_register_func_for_add_image(WaApplyFallbackToImage);
+    NSLog(@"[WaProxyHook] Installed JIT-Less socket hooks via GOT rebinding (%zu symbols)", gFallbackRebindCount);
+    return YES;
 }
 
 // ---------------------------------------------------------------------------

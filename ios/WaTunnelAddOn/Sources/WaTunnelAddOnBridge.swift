@@ -200,6 +200,7 @@ public final class WaTunnelAddOnBridge: NSObject {
 struct WaTunnelAddOnView: View {
     @ObservedObject var controller: WaTunnelAddOnController
     let embeddedInSettings: Bool
+    @State private var showBrowser = false
 
     var body: some View {
         Group {
@@ -211,6 +212,9 @@ struct WaTunnelAddOnView: View {
                         .navigationTitle("WaTunnel V2")
                 }
             }
+        }
+        .fullScreenCover(isPresented: $showBrowser) {
+            WaTunnelBrowserView(listenAddr: controller.listenAddr)
         }
     }
 
@@ -271,19 +275,33 @@ struct WaTunnelAddOnView: View {
                 }
 
                 if controller.stats.running {
-                    Button {
-                        controller.testTunnel()
-                    } label: {
-                        Text(controller.isTesting ? "Testing Tunnel..." : "Test Tunnel (httpbin.org/ip)")
-                            .font(.footnote.monospaced().weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(Color.primary.opacity(0.06))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.25), lineWidth: 1))
-                            .foregroundStyle(Color.primary)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    HStack(spacing: 8) {
+                        Button {
+                            controller.testTunnel()
+                        } label: {
+                            Text(controller.isTesting ? "Testing..." : "Test Tunnel")
+                                .font(.footnote.monospaced().weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.primary.opacity(0.06))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                                .foregroundStyle(Color.primary)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .disabled(controller.isTesting)
+
+                        Button {
+                            showBrowser = true
+                        } label: {
+                            Text("Open Browser")
+                                .font(.footnote.monospaced().weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.primary)
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
                     }
-                    .disabled(controller.isTesting)
 
                     if !controller.testResultText.isEmpty {
                         Text(controller.testResultText)
