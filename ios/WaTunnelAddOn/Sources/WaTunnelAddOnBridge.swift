@@ -1,0 +1,323 @@
+import Foundation
+import SwiftUI
+import UIKit
+import Combine
+import ObjectiveC.runtime
+
+#if canImport(WaTunnelCore)
+import WaTunnelCore
+#endif
+
+struct AddOnTunnelStats: Codable {
+    var running: Bool = false
+    var bytesIn: Int64 = 0
+    var bytesOut: Int64 = 0
+    var wireBytes: Int64 = 0
+    var messagesSent: Int64 = 0
+    var messagesRecv: Int64 = 0
+    var cacheHits: Int64 = 0
+    var activeStreams: Int = 0
+    var listenAddr: String = "127.0.0.1:8080"
+
+    var ratioText: String {
+        let totalRaw = bytesIn + bytesOut
+        guard wireBytes > 0, totalRaw > 0 else { return "—" }
+        return String(format: "%.1fx", Double(totalRaw) / Double(wireBytes))
+    }
+}
+
+struct AddOnPairingState: Codable {
+    var connected: Bool = false
+    var loggedIn: Bool = false
+    var jid: String = ""
+    var pairCode: String = ""
+    var lastError: String = ""
+}
+
+@MainActor
+final class WaTunnelAddOnController: ObservableObject {
+    static let shared = WaTunnelAddOnController()
+
+    @Published var stats = AddOnTunnelStats()
+    @Published var pairing = AddOnPairingState()
+    @Published var listenAddr: String {
+        didSet { UserDefaults.standard.set(listenAddr, forKey: "WaTunnelV2.listenAddr") }
+    }
+    @Published var targetJID: String {
+        didSet { UserDefaults.standard.set(targetJID, forKey: "WaTunnelV2.targetJID") }
+    }
+    @Published var hmacSecret: String {
+        didSet { UserDefaults.standard.set(hmacSecret, forKey: "WaTunnelV2.hmacSecret") }
+    }
+    @Published var phoneNumber: String {
+        didSet { UserDefaults.standard.set(phoneNumber, forKey: "WaTunnelV2.phoneNumber") }
+    }
+    @Published var statusLine = "Idle"
+
+    private var timer: Timer?
+
+    private init() {
+        let ud = UserDefaults.standard
+        self.listenAddr = ud.string(forKey: "WaTunnelV2.listenAddr") ?? "127.0.0.1:8080"
+        self.targetJID = ud.string(forKey: "WaTunnelV2.targetJID") ?? ""
+        self.hmacSecret = ud.string(forKey: "WaTunnelV2.hmacSecret") ?? ""
+        self.phoneNumber = ud.string(forKey: "WaTunnelV2.phoneNumber") ?? ""
+    }
+
+    func start() {
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent("watunnel_v2_addon").path ?? NSTemporaryDirectory()
+        try? FileManager.default.createDirectory(atPath: baseDir, withIntermediateDirectories: true)
+
+        #if canImport(WaTunnelCore)
+        let errStr = MobileStartEngineSafe(baseDir, listenAddr, targetJID, hmacSecret)
+        if !errStr.isEmpty {
+            statusLine = "Error: \(errStr)"
+            setLiveContainerBadge(nil)
+            return
+        }
+        statusLine = "Running on \(listenAddr)"
+        setLiveContainerBadge("ON")
+        #else
+        statusLine = "WaTunnelCore.xcframework not linked"
+        #endif
+        startPolling()
+    }
+
+    func stop() {
+        #if canImport(WaTunnelCore)
+        MobileStopEngine()
+        #endif
+        timer?.invalidate()
+        timer = nil
+        stats.running = false
+        statusLine = "Stopped"
+        setLiveContainerBadge(nil)
+    }
+
+    func requestPairCode() {
+        #if canImport(WaTunnelCore)
+        let raw = MobileRequestPairCodeJSON(phoneNumber)
+        if let data = raw.data(using: .utf8),
+           let obj = try? JSONDecoder().decode([String: String].self, from: data) {
+            pairing.pairCode = obj["code"] ?? ""
+            pairing.lastError = obj["error"] ?? ""
+        } else {
+            pairing.lastError = "Unexpected pairing response"
+        }
+        #else
+        pairing.lastError = "WaTunnelCore.xcframework not linked"
+        #endif
+    }
+
+    private func startPolling() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+    }
+
+    func refresh() {
+        #if canImport(WaTunnelCore)
+        if let data = MobileGetStatsJSON().data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(AddOnTunnelStats.self, from: data) {
+            stats = decoded
+        }
+        if let pdata = MobileGetPairingStatusJSON().data(using: .utf8),
+           let pdec = try? JSONDecoder().decode(AddOnPairingState.self, from: pdata) {
+            pairing = pdec
+        }
+        #endif
+    }
+
+    private func setLiveContainerBadge(_ badge: String?) {
+        guard let cls: AnyClass = NSClassFromString("LCUITweakHelper") else { return }
+        let sel = NSSelectorFromString("setBadge:forTab:")
+        guard (cls as AnyObject).responds(to: sel) else { return }
+        _ = (cls as AnyObject).perform(sel, with: badge, with: "watunnel")
+    }
+}
+
+@objc(WaTunnelAddOnBridge)
+public final class WaTunnelAddOnBridge: NSObject {
+    @MainActor
+    @objc public static func makeTabViewController() -> UIViewController {
+        let vc = UIHostingController(rootView: WaTunnelAddOnView(controller: .shared, embeddedInSettings: false))
+        vc.title = "WaTunnel"
+        return vc
+    }
+
+    @MainActor
+    @objc public static func makeSettingsViewController() -> UIViewController {
+        let vc = UIHostingController(rootView: WaTunnelAddOnView(controller: .shared, embeddedInSettings: true))
+        vc.title = "WaTunnel V2"
+        return vc
+    }
+}
+
+struct WaTunnelAddOnView: View {
+    @ObservedObject var controller: WaTunnelAddOnController
+    let embeddedInSettings: Bool
+
+    var body: some View {
+        Group {
+            if embeddedInSettings {
+                content
+            } else {
+                NavigationStack {
+                    content
+                        .navigationTitle("WaTunnel V2")
+                }
+            }
+        }
+    }
+
+    private var content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Circle()
+                            .fill(controller.stats.running ? Color.primary : Color.secondary.opacity(0.4))
+                            .frame(width: 8, height: 8)
+                        Text(controller.stats.running ? "TUNNEL ACTIVE" : "IDLE")
+                            .font(.caption.monospaced().weight(.semibold))
+                        Spacer()
+                        Text("WAH2 · ADD-ON")
+                            .font(.caption2.monospaced())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                    }
+                    Text(controller.statusLine)
+                        .font(.subheadline.monospaced())
+                        .foregroundStyle(.secondary)
+                    Text("Run guest apps in LiveContainer Multitask mode with WaProxyHook.dylib enabled.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.05))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 10) {
+                    fieldRow(label: "LOCAL PROXY", text: $controller.listenAddr, placeholder: "127.0.0.1:8080")
+                    fieldRow(label: "GROUP JID (24H DISAPPEARING)", text: $controller.targetJID, placeholder: "120363...@g.us (or blank for self)")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("WAH2 HMAC SECRET")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        SecureField("Optional shared secret", text: $controller.hmacSecret)
+                            .font(.footnote.monospaced())
+                            .padding(10)
+                            .background(Color.primary.opacity(0.04))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.18), lineWidth: 1))
+                    }
+                }
+
+                Button {
+                    controller.stats.running ? controller.stop() : controller.start()
+                } label: {
+                    Text(controller.stats.running ? "Stop WaTunnel" : "Start WaTunnel")
+                        .font(.callout.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(controller.stats.running ? Color.primary.opacity(0.14) : Color.primary)
+                        .foregroundStyle(controller.stats.running ? Color.primary : Color(uiColor: .systemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("WHATSAPP LINK")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Text(controller.pairing.loggedIn ? "Linked: \(controller.pairing.jid)" : "Not linked")
+                        .font(.footnote.monospaced())
+                    if !controller.pairing.loggedIn {
+                        HStack(spacing: 8) {
+                            TextField("Phone (e.g. 5218112345678)", text: $controller.phoneNumber)
+                                .font(.footnote.monospaced())
+                                .keyboardType(.numberPad)
+                                .padding(10)
+                                .background(Color.primary.opacity(0.04))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.18), lineWidth: 1))
+                            Button("Pair") { controller.requestPairCode() }
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.primary)
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    if !controller.pairing.pairCode.isEmpty {
+                        Text("Link code: \(controller.pairing.pairCode)")
+                            .font(.title3.monospaced().weight(.bold))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .background(Color.primary.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    if !controller.pairing.lastError.isEmpty {
+                        Text(controller.pairing.lastError)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    statCard("SAVINGS", controller.stats.ratioText)
+                    statCard("STREAMS", "\(controller.stats.activeStreams)")
+                    statCard("MSGS SENT", "\(controller.stats.messagesSent)")
+                    statCard("MSGS RECV", "\(controller.stats.messagesRecv)")
+                    statCard("WIRE BYTES", formatBytes(controller.stats.wireBytes))
+                    statCard("CACHE HITS", "\(controller.stats.cacheHits)")
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func fieldRow(label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .font(.footnote.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(10)
+                .background(Color.primary.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.18), lineWidth: 1))
+        }
+    }
+
+    private func statCard(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.headline.monospaced())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.primary.opacity(0.05))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func formatBytes(_ n: Int64) -> String {
+        if n < 1024 { return "\(n) B" }
+        if n < 1024 * 1024 { return String(format: "%.1f KB", Double(n) / 1024.0) }
+        return String(format: "%.2f MB", Double(n) / (1024.0 * 1024.0))
+    }
+}

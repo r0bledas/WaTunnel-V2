@@ -1,0 +1,27 @@
+name: WaTunnelAddOn
+options:
+  bundleIdPrefix: lat.raudel
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  WaTunnelAddOn:
+    type: framework
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    dependencies:
+      - framework: ../WaTunnelApp/Frameworks/WaTunnelCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: WaTunnelAddOn
+        INFOPLIST_FILE: Info.plist
+        SWIFT_VERSION: "5.9"
+        DEFINES_MODULE: "YES"
+        MACH_O_TYPE: mh_dylib
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        ENABLE_BITCODE: "NO"
+        SKIP_INSTALL: "NO"
+        OTHER_LDFLAGS: "-lresolv -lsqlite3"

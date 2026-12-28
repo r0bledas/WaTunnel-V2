@@ -29,3 +29,12 @@ go/watunnel-client
 go/watunnel-client.exe
 ios/WaTunnelApp/*.xcodeproj/
 ios/WaTunnelApp/*.xcworkspace/
+ios/WaTunnelAddOn/*.xcodeproj/
+ios/WaTunnelAddOn/*.xcworkspace/
+ios/WaTunnelAddOn/build_out/
+ios/WaTunnelApp/build_out/
+ios/WaTunnelApp/build_ipa/
+ios/WaTunnelAddOn/*.zip
+ios/WaTunnelApp/*.ipa
+
+references/

@@ -87,10 +87,35 @@ jobs:
           name: WaTunnelCore-xcframework
           path: ios/WaTunnelApp/Frameworks/WaTunnelCore.xcframework
 
-      - name: Build unsigned WaTunnelApp.ipa (arm64 for LiveContainer)
-        working-directory: ios/WaTunnelApp
+      - name: Build WaTunnelAddOn.framework (LiveContainer UIAddOn)
+        working-directory: ios/WaTunnelAddOn
         run: |
           brew install xcodegen
+          xcodegen generate
+          xcodebuild \
+            -project WaTunnelAddOn.xcodeproj \
+            -scheme WaTunnelAddOn \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
+            build
+          lipo -info build_out/WaTunnelAddOn.framework/WaTunnelAddOn
+          (cd build_out && zip -qry ../WaTunnelAddOn.framework.zip WaTunnelAddOn.framework)
+          ls -lh WaTunnelAddOn.framework.zip
+
+      - name: Upload WaTunnelAddOn.framework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WaTunnelAddOn-LiveContainer-UIAddOn
+          path: ios/WaTunnelAddOn/WaTunnelAddOn.framework.zip
+
+      - name: Build unsigned WaTunnelApp.ipa (optional standalone fallback)
+        working-directory: ios/WaTunnelApp
+        run: |
           xcodegen generate
           xcodebuild \
             -project WaTunnelApp.xcodeproj \
