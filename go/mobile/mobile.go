@@ -104,6 +104,25 @@ func RequestPairCode(phone string) (string, error) {
 	return e.transport.RequestPairCode(ctx, phone)
 }
 
+// StartEngineSafe starts the engine and returns "" on success or an error string (clean Swift FFI).
+func StartEngineSafe(dbDir, listenAddr, targetJID, hmacSecret string) string {
+	if err := StartEngine(dbDir, listenAddr, targetJID, hmacSecret); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// RequestPairCodeJSON requests a pairing code and returns JSON {"code":"...","error":"..."}.
+func RequestPairCodeJSON(phone string) string {
+	code, err := RequestPairCode(phone)
+	res := map[string]string{"code": code, "error": ""}
+	if err != nil {
+		res["error"] = err.Error()
+	}
+	b, _ := json.Marshal(res)
+	return string(b)
+}
+
 // GetStatsJSON returns JSON-encoded proxy & tunnel telemetry.
 func GetStatsJSON() string {
 	mu.Lock()

@@ -36,13 +36,13 @@ static NSDictionary *WaBuildProxyDict(void) {
     NSString *host = WaProxyHost();
     NSNumber *port = @(WaProxyPort());
     return @{
-        (__bridge NSString *)kCFNetworkProxiesHTTPEnable: @YES,
-        (__bridge NSString *)kCFNetworkProxiesHTTPProxy: host,
-        (__bridge NSString *)kCFNetworkProxiesHTTPPort: port,
-        (__bridge NSString *)kCFNetworkProxiesHTTPSEnable: @YES,
-        (__bridge NSString *)kCFNetworkProxiesHTTPSProxy: host,
-        (__bridge NSString *)kCFNetworkProxiesHTTPSPort: port,
-        (__bridge NSString *)kCFNetworkProxiesExceptionsList: @[@"localhost", @"127.0.0.1", @"::1"],
+        @"HTTPEnable": @YES,
+        @"HTTPProxy": host,
+        @"HTTPPort": port,
+        @"HTTPSEnable": @YES,
+        @"HTTPSProxy": host,
+        @"HTTPSPort": port,
+        @"ExceptionsList": @[@"localhost", @"127.0.0.1", @"::1"],
     };
 }
 
@@ -61,7 +61,7 @@ static NSArray *WaBuildNWProxyConfigs(void) {
         nw_proxy_config_add_excluded_domain(cfg, "whatsapp.net");
         nw_proxy_config_add_excluded_domain(cfg, "whatsapp.com");
         nw_proxy_config_add_excluded_domain(cfg, "cdn.whatsapp.net");
-        return @[(__bridge id)cfg];
+        return @[cfg];
     }
     return nil;
 }

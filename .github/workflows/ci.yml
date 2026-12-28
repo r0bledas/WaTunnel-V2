@@ -57,6 +57,7 @@ jobs:
           chmod +x build_dylib.sh
           ./build_dylib.sh WaProxyHook.dylib
           lipo -info WaProxyHook.dylib
+          otool -L WaProxyHook.dylib
 
       - name: Upload WaProxyHook.dylib artifact
         uses: actions/upload-artifact@v4
@@ -75,11 +76,40 @@ jobs:
         run: |
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind
           gomobile init
-          gomobile bind -target=ios -iosversion=17.0 -o ../WaTunnelCore.xcframework ./mobile
+          mkdir -p ../ios/WaTunnelApp/Frameworks
+          gomobile bind -target=ios -iosversion=17.0 -o ../ios/WaTunnelApp/Frameworks/WaTunnelCore.xcframework ./mobile
 
       - name: Upload WaTunnelCore.xcframework artifact
         uses: actions/upload-artifact@v4
         with:
           name: WaTunnelCore-xcframework
-          path: WaTunnelCore.xcframework
+          path: ios/WaTunnelApp/Frameworks/WaTunnelCore.xcframework
+
+      - name: Build unsigned WaTunnelApp.ipa (arm64 for LiveContainer)
+        working-directory: ios/WaTunnelApp
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild \
+            -project WaTunnelApp.xcodeproj \
+            -scheme WaTunnelApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
+            build
+          mkdir -p build_ipa/Payload
+          cp -R build_out/WaTunnelApp.app build_ipa/Payload/
+          (cd build_ipa && zip -qry ../WaTunnelApp.ipa Payload)
+          ls -lh WaTunnelApp.ipa
+
+      - name: Upload WaTunnelApp.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WaTunnelApp-iOS-unsigned-ipa
+          path: ios/WaTunnelApp/WaTunnelApp.ipa

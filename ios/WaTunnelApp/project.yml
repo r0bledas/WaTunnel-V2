@@ -12,7 +12,7 @@ targets:
       - path: Sources
     dependencies:
       - framework: Frameworks/WaTunnelCore.xcframework
-        embed: true
+        embed: false
     settings:
       base:
         PRODUCT_NAME: WaTunnelApp

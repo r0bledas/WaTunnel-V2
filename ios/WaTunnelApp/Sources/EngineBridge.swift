@@ -51,10 +51,9 @@ final class EngineBridge: ObservableObject {
         try? FileManager.default.createDirectory(atPath: dbDir, withIntermediateDirectories: true)
 
         #if canImport(WaTunnelCore)
-        var err: NSError?
-        MobileStartEngine(dbDir, listenAddr, targetJID, hmacSecret, &err)
-        if let err {
-            statusLine = "Error: \(err.localizedDescription)"
+        let errStr = MobileStartEngineSafe(dbDir, listenAddr, targetJID, hmacSecret)
+        if !errStr.isEmpty {
+            statusLine = "Error: \(errStr)"
             return
         }
         statusLine = "Running on \(listenAddr)"
@@ -76,13 +75,13 @@ final class EngineBridge: ObservableObject {
 
     func requestPairCode() {
         #if canImport(WaTunnelCore)
-        var err: NSError?
-        let code = MobileRequestPairCode(phoneNumber, &err)
-        if let err {
-            pairing.lastError = err.localizedDescription
+        let raw = MobileRequestPairCodeJSON(phoneNumber)
+        if let data = raw.data(using: .utf8),
+           let obj = try? JSONDecoder().decode([String: String].self, from: data) {
+            pairing.pairCode = obj["code"] ?? ""
+            pairing.lastError = obj["error"] ?? ""
         } else {
-            pairing.pairCode = code
-            pairing.lastError = ""
+            pairing.lastError = "Unexpected pairing response"
         }
         #else
         pairing.lastError = "WaTunnelCore.xcframework not linked"
