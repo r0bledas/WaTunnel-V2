@@ -106,8 +106,17 @@ func (t *WhatsmeowTransport) GetQRChannel(ctx context.Context) (<-chan whatsmeow
 
 // RequestPairCode pairs this device using a phone number link code (ideal on iPhone without a 2nd camera).
 func (t *WhatsmeowTransport) RequestPairCode(ctx context.Context, phone string) (string, error) {
+	if !t.client.IsConnected() {
+		if err := t.client.Connect(); err != nil {
+			t.mu.Lock()
+			t.lastErr = err.Error()
+			t.mu.Unlock()
+			return "", err
+		}
+	}
 	clean := strings.TrimSpace(strings.TrimPrefix(phone, "+"))
-	code, err := t.client.PairPhone(ctx, clean, true, whatsmeow.PairClientChrome, "WaTunnel V2")
+	// WhatsApp strictly validates clientDisplayName as "Browser (OS)" or returns 400 bad-request.
+	code, err := t.client.PairPhone(ctx, clean, true, whatsmeow.PairClientChrome, "Chrome (Mac OS)")
 	t.mu.Lock()
 	if err != nil {
 		t.lastErr = err.Error()

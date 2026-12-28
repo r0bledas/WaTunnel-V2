@@ -254,12 +254,22 @@ struct WaTunnelAddOnView: View {
                         }
                     }
                     if !controller.pairing.pairCode.isEmpty {
-                        Text("Link code: \(controller.pairing.pairCode)")
-                            .font(.title3.monospaced().weight(.bold))
+                        Button {
+                            UIPasteboard.general.string = controller.pairing.pairCode
+                        } label: {
+                            VStack(spacing: 4) {
+                                Text(controller.pairing.pairCode)
+                                    .font(.title3.monospaced().weight(.bold))
+                                Text("Tap to copy code")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .background(Color.primary.opacity(0.08))
                             .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
                     }
                     if !controller.pairing.lastError.isEmpty {
                         Text(controller.pairing.lastError)
