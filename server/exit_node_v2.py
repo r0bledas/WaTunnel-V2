@@ -139,8 +139,8 @@ class ExitNodeV2:
         adblock: bool = True,
         interactive_ms: int = 80,
         bulk_ms: int = 250,
-        pacer_burst: int = 2,
-        pacer_interval_s: float = 1.5,
+        pacer_burst: int = 4,
+        pacer_interval_s: float = 0.8,
     ):
         self.codec = codec
         self.send_text_fn = send_text_fn
@@ -363,8 +363,9 @@ class ExitNodeV2:
         if old:
             old.close()
 
-        # Ack OPEN with an empty OPEN frame carrying piggybacked ack
-        self._enqueue_out(chat_id, wah2.Frame(wah2.TYPE_OPEN, b'{"ok":true}', frame.stream_id, st.next_seq(), frame.seq, wah2.FLAG_URGENT))
+        # Ack OPEN with seq=0 WITHOUT consuming st.next_seq() so the first TYPE_DATA carries seq=0
+        # (matching Go proxy.go writeOrderedStream which expects rxNext starting at 0).
+        self._enqueue_out(chat_id, wah2.Frame(wah2.TYPE_OPEN, b'{"ok":true}', frame.stream_id, 0, frame.seq, wah2.FLAG_URGENT))
         threading.Thread(target=self._tcp_pump, args=(key, st), daemon=True).start()
 
     def _tcp_pump(self, key: Tuple[str, int], st: _TcpStream) -> None:
@@ -442,9 +443,13 @@ def _make_waha_senders(waha_url: str, api_key: str, session: str):
             pass
 
     def download_media(media_dict: dict) -> bytes:
-        url = media_dict.get("url") or ""
+        url = (media_dict.get("url") or "").strip()
         if not url:
             raise ValueError("Missing media URL")
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.hostname in ("localhost", "127.0.0.1", "waha", "0.0.0.0"):
+            path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            url = f"{waha_url}{path_q}"
         req = urllib.request.Request(url, headers={"X-Api-Key": api_key})
         with urllib.request.urlopen(req, timeout=45) as resp:
             return resp.read()
