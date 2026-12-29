@@ -263,9 +263,12 @@ typedef void (*litehook_rebind_symbol_t)(const struct mach_header_64 *targetHead
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
 static void (*orig_freeaddrinfo)(struct addrinfo *) = NULL;
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+static int (*orig_connect_nocancel)(int, const struct sockaddr *, socklen_t) = NULL;
 static int (*orig_connectx)(int, const sa_endpoints_t *, sae_associd_t, unsigned int,
                             const struct iovec *, unsigned int, size_t *, sae_connid_t *) = NULL;
 static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+static ssize_t (*orig_sendto_nocancel)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
 
 static BOOL WaSendAll(int fd, const uint8_t *buf, size_t len) {
     size_t sent = 0;
@@ -631,6 +634,57 @@ static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags,
     return orig_sendto(fd, buf, len, flags, dest_addr, addrlen);
 }
 
+static NSDictionary *WaBuildProxyDict(void);
+
+static CFDictionaryRef hook_CFNetworkCopySystemProxySettings(void) {
+    @autoreleasepool {
+        NSDictionary *dict = WaBuildProxyDict();
+        return (__bridge_retained CFDictionaryRef)dict;
+    }
+}
+
+static int hook_connect_nocancel(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!orig_connect_nocancel) {
+        return hook_connect(fd, addr, len);
+    }
+    if (!gSocketHooksActive || !addr || WaIsLoopbackOrLocal(addr)) {
+        return orig_connect_nocancel(fd, addr, len);
+    }
+    int stype = 0;
+    socklen_t slen = sizeof(stype);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0) {
+        return orig_connect_nocancel(fd, addr, len);
+    }
+    if (stype == SOCK_DGRAM) {
+        if (WaSockaddrPortHost(addr) == 443) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+        return orig_connect_nocancel(fd, addr, len);
+    }
+    if (stype == SOCK_STREAM) {
+        return WaConnectViaSocks5(fd, addr);
+    }
+    return orig_connect_nocancel(fd, addr, len);
+}
+
+static ssize_t hook_sendto_nocancel(int fd, const void *buf, size_t len, int flags,
+                                    const struct sockaddr *dest_addr, socklen_t addrlen) {
+    if (!orig_sendto_nocancel) {
+        return hook_sendto(fd, buf, len, flags, dest_addr, addrlen);
+    }
+    if (gSocketHooksActive && dest_addr && !WaIsLoopbackOrLocal(dest_addr) &&
+        WaSockaddrPortHost(dest_addr) == 443) {
+        int stype = 0;
+        socklen_t slen = sizeof(stype);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+    }
+    return orig_sendto_nocancel(fd, buf, len, flags, dest_addr, addrlen);
+}
+
 // ---------------------------------------------------------------------------
 // JIT-Less Mach-O GOT Rebinding (zero __TEXT writes, safe on iOS 17-26)
 // ---------------------------------------------------------------------------
@@ -641,7 +695,7 @@ typedef struct {
 } WaRebindEntry;
 
 static const struct mach_header_64 *gSelfHeader = NULL;
-static WaRebindEntry gFallbackRebinds[8];
+static WaRebindEntry gFallbackRebinds[16];
 static size_t gFallbackRebindCount = 0;
 
 typedef bool (*tpro_supported_t)(void);
@@ -752,9 +806,12 @@ static BOOL WaInstallSocketHooks(void) {
     orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
     orig_freeaddrinfo = (void (*)(struct addrinfo *))dlsym(RTLD_DEFAULT, "freeaddrinfo");
     orig_connect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect");
+    orig_connect_nocancel = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect$NOCANCEL");
     orig_connectx = (int (*)(int, const sa_endpoints_t *, sae_associd_t, unsigned int,
                              const struct iovec *, unsigned int, size_t *, sae_connid_t *))dlsym(RTLD_DEFAULT, "connectx");
     orig_sendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "sendto");
+    orig_sendto_nocancel = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "sendto$NOCANCEL");
+    orig_CFNetworkCopySystemProxySettings = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
 
     if (!orig_connect) {
         return NO;
@@ -768,14 +825,23 @@ static BOOL WaInstallSocketHooks(void) {
             rebindFn(NULL, (void *)orig_freeaddrinfo, (void *)hook_freeaddrinfo, WaShouldRebindImage);
         }
         rebindFn(NULL, (void *)orig_connect, (void *)hook_connect, WaShouldRebindImage);
+        if (orig_connect_nocancel && orig_connect_nocancel != orig_connect) {
+            rebindFn(NULL, (void *)orig_connect_nocancel, (void *)hook_connect_nocancel, WaShouldRebindImage);
+        }
         if (orig_connectx) {
             rebindFn(NULL, (void *)orig_connectx, (void *)hook_connectx, WaShouldRebindImage);
         }
         if (orig_sendto) {
             rebindFn(NULL, (void *)orig_sendto, (void *)hook_sendto, WaShouldRebindImage);
         }
+        if (orig_sendto_nocancel && orig_sendto_nocancel != orig_sendto) {
+            rebindFn(NULL, (void *)orig_sendto_nocancel, (void *)hook_sendto_nocancel, WaShouldRebindImage);
+        }
+        if (orig_CFNetworkCopySystemProxySettings) {
+            rebindFn(NULL, (void *)orig_CFNetworkCopySystemProxySettings, (void *)hook_CFNetworkCopySystemProxySettings, WaShouldRebindImage);
+        }
         gSocketHooksActive = YES;
-        NSLog(@"[WaProxyHook] Installed JIT-Less socket hooks via litehook_rebind_symbol");
+        NSLog(@"[WaProxyHook] Installed JIT-Less hooks via litehook_rebind_symbol");
         return YES;
     }
 
@@ -790,11 +856,20 @@ static BOOL WaInstallSocketHooks(void) {
         gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_freeaddrinfo), (void *)hook_freeaddrinfo };
     }
     gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_connect), (void *)hook_connect };
+    if (orig_connect_nocancel && orig_connect_nocancel != orig_connect) {
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_connect_nocancel), (void *)hook_connect_nocancel };
+    }
     if (orig_connectx) {
         gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_connectx), (void *)hook_connectx };
     }
     if (orig_sendto) {
         gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_sendto), (void *)hook_sendto };
+    }
+    if (orig_sendto_nocancel && orig_sendto_nocancel != orig_sendto) {
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_sendto_nocancel), (void *)hook_sendto_nocancel };
+    }
+    if (orig_CFNetworkCopySystemProxySettings) {
+        gFallbackRebinds[gFallbackRebindCount++] = (WaRebindEntry){ WaStripCodePtr((void *)orig_CFNetworkCopySystemProxySettings), (void *)hook_CFNetworkCopySystemProxySettings };
     }
 
     gSocketHooksActive = YES;
@@ -940,6 +1015,27 @@ static void WaProxyHookInit(void) {
             gProxyIPv4Net = htonl(INADDR_LOOPBACK);
         }
 
+        // Set standard proxy environment variables for C/C++ stacks (Proxygen/cURL/etc.)
+        NSString *httpProxyURL = [NSString stringWithFormat:@"http://%@:%u", host, (unsigned)gProxyPortHost];
+        NSString *socksProxyURL = [NSString stringWithFormat:@"socks5h://%@:%u", host, (unsigned)gProxyPortHost];
+        setenv("http_proxy", httpProxyURL.UTF8String, 1);
+        setenv("https_proxy", httpProxyURL.UTF8String, 1);
+        setenv("HTTP_PROXY", httpProxyURL.UTF8String, 1);
+        setenv("HTTPS_PROXY", httpProxyURL.UTF8String, 1);
+        setenv("ALL_PROXY", socksProxyURL.UTF8String, 1);
+        setenv("no_proxy", "localhost,127.0.0.1,.local,whatsapp.net,whatsapp.com", 1);
+
+        // Process-wide iOS 17+ Network.framework default privacy context proxy
+        BOOL nwDefaultOK = NO;
+        if (@available(iOS 17.0, *)) {
+            NSArray *cfgs = WaBuildNWProxyConfigs();
+            if (cfgs.count > 0) {
+                nw_proxy_config_t cfg = (nw_proxy_config_t)cfgs.firstObject;
+                nw_privacy_context_add_proxy(NW_DEFAULT_PRIVACY_CONTEXT, cfg);
+                nwDefaultOK = YES;
+            }
+        }
+
         WaSwizzleClassMethod(NSURLSessionConfiguration.class,
                              @selector(defaultSessionConfiguration),
                              @selector(wa_defaultSessionConfiguration));
@@ -958,7 +1054,7 @@ static void WaProxyHookInit(void) {
             sockOK = WaInstallSocketHooks();
         }
 
-        NSLog(@"[WaProxyHook] Active -> %@:%u (ObjC=YES, BSD-SOCKS5+FakeDNS=%@, QUIC-blocked=YES)",
-              host, (unsigned)gProxyPortHost, sockOK ? @"YES" : @"NO");
+        NSLog(@"[WaProxyHook] Active -> %@:%u (ObjC=YES, NWDefault=%@, CFProxy+BSD-GOT=%@, QUIC-blocked=YES)",
+              host, (unsigned)gProxyPortHost, nwDefaultOK ? @"YES" : @"NO", sockOK ? @"YES" : @"NO");
     }
 }
