@@ -2,26 +2,121 @@ import SwiftUI
 import WebKit
 import Network
 
+// ---------------------------------------------------------------------------
+// Persisted Shortcuts & Search Engine Models
+// ---------------------------------------------------------------------------
+
+struct WaBrowserShortcut: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var title: String
+    var url: String
+
+    static let defaults: [WaBrowserShortcut] = [
+        WaBrowserShortcut(title: "DDG Lite", url: "https://lite.duckduckgo.com/lite/"),
+        WaBrowserShortcut(title: "Wikipedia", url: "https://en.m.wikipedia.org"),
+        WaBrowserShortcut(title: "Google", url: "https://www.google.com"),
+        WaBrowserShortcut(title: "Instagram", url: "https://www.instagram.com"),
+        WaBrowserShortcut(title: "My IP", url: "https://httpbin.org/ip"),
+    ]
+}
+
+enum WaSearchEngine: String, CaseIterable, Identifiable {
+    case ddgLite = "DDG Lite"
+    case ddg = "DuckDuckGo"
+    case google = "Google"
+    case wikipedia = "Wikipedia"
+
+    var id: String { rawValue }
+
+    func searchURL(for query: String) -> URL? {
+        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        switch self {
+        case .ddgLite: return URL(string: "https://lite.duckduckgo.com/lite/?q=" + q)
+        case .ddg: return URL(string: "https://duckduckgo.com/?q=" + q)
+        case .google: return URL(string: "https://www.google.com/search?q=" + q)
+        case .wikipedia: return URL(string: "https://en.m.wikipedia.org/w/index.php?search=" + q)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lite Mode WKContentRuleList JSON (blocks heavy media/fonts/trackers)
+// ---------------------------------------------------------------------------
+
+private let kWaLiteModeRulesJSON = """
+[
+  {
+    "trigger": { "url-filter": ".*", "resource-type": ["image", "media", "font"] },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": [
+        "*doubleclick.net", "*googlesyndication.com", "*google-analytics.com",
+        "*googletagmanager.com", "*googleadservices.com", "*adservice.google.com",
+        "*connect.facebook.net", "*taboola.com", "*outbrain.com", "*criteo.com",
+        "*scorecardresearch.com", "*hotjar.com", "*fullstory.com", "*segment.io",
+        "*mixpanel.com", "*amplitude.com", "*sentry.io", "*clarity.ms"
+      ]
+    },
+    "action": { "type": "block" }
+  }
+]
+"""
+
+// ---------------------------------------------------------------------------
+// Per-Tab State (starts on 0-byte Offline Start Page; WKWebView created lazily)
+// ---------------------------------------------------------------------------
+
 @MainActor
-final class WaBrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
-    @Published var urlText: String = "https://www.google.com"
-    @Published var pageTitle: String = "WaBrowser"
+final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate {
+    let id = UUID()
+
+    @Published var isOnStartPage: Bool = true
+    @Published var urlText: String = ""
+    @Published var pageTitle: String = "Start Page"
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
     @Published var isLoading: Bool = false
     @Published var progress: Double = 0.0
     @Published var lastError: String = ""
 
-    fileprivate weak var webView: WKWebView?
+    fileprivate var webView: WKWebView?
     private var progressObs: NSKeyValueObservation?
     private var titleObs: NSKeyValueObservation?
     private var backObs: NSKeyValueObservation?
     private var fwdObs: NSKeyValueObservation?
     private var loadingObs: NSKeyValueObservation?
 
-    func attach(_ wv: WKWebView) {
-        self.webView = wv
+    func ensureWebView(listenAddr: String, liteRuleList: WKContentRuleList?) -> WKWebView {
+        if let existing = webView {
+            return existing
+        }
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        if let rl = liteRuleList {
+            config.userContentController.add(rl)
+        }
+
+        let store = WKWebsiteDataStore.default()
+        if #available(iOS 17.0, *) {
+            let parts = listenAddr.split(separator: ":")
+            let hostStr = parts.first.map(String.init) ?? "127.0.0.1"
+            let portNum = (parts.count > 1 ? UInt16(parts[1]) : nil) ?? 8080
+            if let port = NWEndpoint.Port(rawValue: portNum) {
+                let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(hostStr), port: port)
+                var proxyCfg = ProxyConfiguration(httpCONNECTProxy: endpoint)
+                proxyCfg.excludedDomains = ["localhost", "127.0.0.1", ".local"]
+                store.proxyConfigurations = [proxyCfg]
+            }
+        }
+        config.websiteDataStore = store
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
+
         progressObs = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] w, _ in
             Task { @MainActor in self?.progress = w.estimatedProgress }
         }
@@ -39,9 +134,20 @@ final class WaBrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         loadingObs = wv.observe(\.isLoading, options: [.new]) { [weak self] w, _ in
             Task { @MainActor in self?.isLoading = w.isLoading }
         }
+
+        self.webView = wv
+        return wv
     }
 
-    func navigate(_ rawInput: String) {
+    func applyLiteRuleList(_ ruleList: WKContentRuleList?) {
+        guard let uc = webView?.configuration.userContentController else { return }
+        uc.removeAllContentRuleLists()
+        if let rl = ruleList {
+            uc.add(rl)
+        }
+    }
+
+    func navigate(rawInput: String, listenAddr: String, searchEngine: WaSearchEngine, aggressiveCache: Bool, liteRuleList: WKContentRuleList?) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         lastError = ""
@@ -52,20 +158,56 @@ final class WaBrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
         } else if !trimmed.contains(" ") && trimmed.contains(".") {
             targetURL = URL(string: "https://" + trimmed)
         } else {
-            let q = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            targetURL = URL(string: "https://www.google.com/search?q=" + q)
+            targetURL = searchEngine.searchURL(for: trimmed)
         }
 
-        if let url = targetURL {
-            urlText = url.absoluteString
-            webView?.load(URLRequest(url: url))
+        guard let url = targetURL else { return }
+        let wv = ensureWebView(listenAddr: listenAddr, liteRuleList: liteRuleList)
+        isOnStartPage = false
+        urlText = url.absoluteString
+        if pageTitle == "Start Page" {
+            pageTitle = url.host ?? url.absoluteString
+        }
+        let policy: URLRequest.CachePolicy = aggressiveCache ? .returnCacheDataElseLoad : .useProtocolCachePolicy
+        let req = URLRequest(url: url, cachePolicy: policy, timeoutInterval: 45)
+        wv.load(req)
+    }
+
+    func goHome() {
+        webView?.stopLoading()
+        isOnStartPage = true
+        lastError = ""
+        urlText = ""
+        pageTitle = "Start Page"
+    }
+
+    func goBack() {
+        if isOnStartPage { return }
+        if webView?.canGoBack == true {
+            webView?.goBack()
+        } else {
+            goHome()
         }
     }
 
-    func goBack() { webView?.goBack() }
-    func goForward() { webView?.goForward() }
+    func goForward() {
+        if isOnStartPage, webView?.url != nil {
+            isOnStartPage = false
+            urlText = webView?.url?.absoluteString ?? ""
+            pageTitle = webView?.title ?? (webView?.url?.host ?? "Page")
+            return
+        }
+        webView?.goForward()
+    }
+
     func reloadOrStop() {
-        if isLoading { webView?.stopLoading() } else { webView?.reload() }
+        guard !isOnStartPage else { return }
+        if isLoading {
+            webView?.stopLoading()
+        } else {
+            // Explicit Reload bypasses local disk cache to fetch fresh content
+            webView?.reloadFromOrigin()
+        }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -86,126 +228,689 @@ final class WaBrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
     }
 }
 
-private struct WaTunneledWebView: UIViewRepresentable {
-    let listenAddr: String
-    @ObservedObject var model: WaBrowserModel
+// ---------------------------------------------------------------------------
+// Shared Browser Store (persists shortcuts, search engine, tabs, Lite Mode)
+// ---------------------------------------------------------------------------
 
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
+@MainActor
+final class WaBrowserStore: ObservableObject {
+    static let shared = WaBrowserStore()
 
-        let store = WKWebsiteDataStore.default()
-        if #available(iOS 17.0, *) {
-            let parts = listenAddr.split(separator: ":")
-            let hostStr = parts.first.map(String.init) ?? "127.0.0.1"
-            let portNum = (parts.count > 1 ? UInt16(parts[1]) : nil) ?? 8080
-            if let port = NWEndpoint.Port(rawValue: portNum) {
-                let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(hostStr), port: port)
-                var proxyCfg = ProxyConfiguration(httpCONNECTProxy: endpoint)
-                proxyCfg.excludedDomains = ["localhost", "127.0.0.1", ".local"]
-                store.proxyConfigurations = [proxyCfg]
-            }
+    @Published var tabs: [WaBrowserTab]
+    @Published var activeTabID: UUID
+    @Published var shortcuts: [WaBrowserShortcut] {
+        didSet { saveShortcuts() }
+    }
+    @Published var searchEngine: WaSearchEngine {
+        didSet { UserDefaults.standard.set(searchEngine.rawValue, forKey: "WaTunnelV2.searchEngine") }
+    }
+    @Published var liteMode: Bool {
+        didSet {
+            UserDefaults.standard.set(liteMode, forKey: "WaTunnelV2.liteMode")
+            syncLiteRules()
         }
-        config.websiteDataStore = store
+    }
+    @Published var aggressiveCache: Bool {
+        didSet { UserDefaults.standard.set(aggressiveCache, forKey: "WaTunnelV2.aggressiveCache") }
+    }
+    @Published var cacheStatusNote: String = ""
 
-        let wv = WKWebView(frame: .zero, configuration: config)
-        wv.allowsBackForwardNavigationGestures = true
-        model.attach(wv)
-        model.navigate(model.urlText)
-        return wv
+    private var compiledLiteRuleList: WKContentRuleList?
+
+    private init() {
+        let firstTab = WaBrowserTab()
+        self.tabs = [firstTab]
+        self.activeTabID = firstTab.id
+
+        let ud = UserDefaults.standard
+        if let data = ud.data(forKey: "WaTunnelV2.browserShortcuts"),
+           let decoded = try? JSONDecoder().decode([WaBrowserShortcut].self, from: data),
+           !decoded.isEmpty {
+            self.shortcuts = decoded
+        } else {
+            self.shortcuts = WaBrowserShortcut.defaults
+        }
+
+        if let rawEngine = ud.string(forKey: "WaTunnelV2.searchEngine"),
+           let eng = WaSearchEngine(rawValue: rawEngine) {
+            self.searchEngine = eng
+        } else {
+            self.searchEngine = .ddgLite
+        }
+
+        self.liteMode = ud.bool(forKey: "WaTunnelV2.liteMode")
+        if ud.object(forKey: "WaTunnelV2.aggressiveCache") == nil {
+            self.aggressiveCache = true
+        } else {
+            self.aggressiveCache = ud.bool(forKey: "WaTunnelV2.aggressiveCache")
+        }
+
+        compileLiteRulesIfNeeded()
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    var activeTab: WaBrowserTab {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+    }
+
+    var activeLiteRuleList: WKContentRuleList? {
+        liteMode ? compiledLiteRuleList : nil
+    }
+
+    func newTab() {
+        let t = WaBrowserTab()
+        tabs.append(t)
+        activeTabID = t.id
+    }
+
+    func closeTab(_ id: UUID) {
+        if let idx = tabs.firstIndex(where: { $0.id == id }) {
+            tabs[idx].webView?.stopLoading()
+            tabs.remove(at: idx)
+        }
+        if tabs.isEmpty {
+            let fresh = WaBrowserTab()
+            tabs = [fresh]
+            activeTabID = fresh.id
+        } else if !tabs.contains(where: { $0.id == activeTabID }) {
+            activeTabID = tabs.last!.id
+        }
+    }
+
+    func closeAllTabs() {
+        for t in tabs { t.webView?.stopLoading() }
+        let fresh = WaBrowserTab()
+        tabs = [fresh]
+        activeTabID = fresh.id
+    }
+
+    func addShortcut(title: String, url: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !u.isEmpty else { return }
+        if !u.hasPrefix("http://") && !u.hasPrefix("https://") {
+            u = "https://" + u
+        }
+        shortcuts.append(WaBrowserShortcut(title: t, url: u))
+    }
+
+    func updateShortcut(_ item: WaBrowserShortcut) {
+        if let idx = shortcuts.firstIndex(where: { $0.id == item.id }) {
+            shortcuts[idx] = item
+        }
+    }
+
+    func deleteShortcut(_ id: UUID) {
+        shortcuts.removeAll(where: { $0.id == id })
+    }
+
+    func resetShortcuts() {
+        shortcuts = WaBrowserShortcut.defaults
+    }
+
+    func clearWebCache() {
+        let types: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            Task { @MainActor in
+                self?.cacheStatusNote = "Disk & memory cache cleared (logins kept)"
+            }
+        }
+    }
+
+    private func saveShortcuts() {
+        if let data = try? JSONEncoder().encode(shortcuts) {
+            UserDefaults.standard.set(data, forKey: "WaTunnelV2.browserShortcuts")
+        }
+    }
+
+    private func compileLiteRulesIfNeeded() {
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "WaTunnelLiteRulesV1",
+            encodedContentRuleList: kWaLiteModeRulesJSON
+        ) { [weak self] list, _ in
+            Task { @MainActor in
+                self?.compiledLiteRuleList = list
+                self?.syncLiteRules()
+            }
+        }
+    }
+
+    private func syncLiteRules() {
+        let rl = activeLiteRuleList
+        for t in tabs {
+            t.applyLiteRuleList(rl)
+        }
+    }
 }
 
-struct WaTunnelBrowserView: View {
-    let listenAddr: String
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var model = WaBrowserModel()
+// ---------------------------------------------------------------------------
+// Zero-Reload Tab WebView Host Container
+// ---------------------------------------------------------------------------
 
-    private let quickLinks: [(String, String)] = [
-        ("Google", "https://www.google.com"),
-        ("DDG Lite", "https://lite.duckduckgo.com/lite/"),
-        ("Instagram", "https://www.instagram.com"),
-        ("Wikipedia", "https://en.m.wikipedia.org"),
-        ("My IP", "http://httpbin.org/ip"),
-    ]
+private struct WaTabWebViewHost: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView(frame: .zero)
+        attach(webView, to: container)
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if uiView.subviews.first !== webView {
+            for sub in uiView.subviews { sub.removeFromSuperview() }
+            attach(webView, to: uiView)
+        }
+    }
+
+    private func attach(_ wv: WKWebView, to container: UIView) {
+        wv.removeFromSuperview()
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: container.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        ])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Full-Screen Browser View
+// ---------------------------------------------------------------------------
+
+struct WaTunnelBrowserView: View {
+    @ObservedObject var controller: WaTunnelAddOnController
+    @StateObject private var store = WaBrowserStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var addressInput: String = ""
+    @State private var showTabsSheet: Bool = false
+    @State private var showAddShortcut: Bool = false
+    @State private var editingShortcut: WaBrowserShortcut?
+    @State private var shortcutTitleInput: String = ""
+    @State private var shortcutURLInput: String = ""
+
+    var body: some View {
+        WaBrowserActiveTabView(
+            controller: controller,
+            store: store,
+            tab: store.activeTab,
+            addressInput: $addressInput,
+            showTabsSheet: $showTabsSheet,
+            showAddShortcut: $showAddShortcut,
+            editingShortcut: $editingShortcut,
+            shortcutTitleInput: $shortcutTitleInput,
+            shortcutURLInput: $shortcutURLInput,
+            onDismiss: { dismiss() }
+        )
+        .sheet(isPresented: $showTabsSheet) {
+            tabsSheet
+        }
+        .sheet(isPresented: $showAddShortcut) {
+            shortcutEditorSheet(isNew: true)
+        }
+        .sheet(item: $editingShortcut) { _ in
+            shortcutEditorSheet(isNew: false)
+        }
+    }
+
+    private var tabsSheet: some View {
+        NavigationStack {
+            List {
+                ForEach(store.tabs) { tab in
+                    Button {
+                        store.activeTabID = tab.id
+                        addressInput = tab.isOnStartPage ? "" : tab.urlText
+                        showTabsSheet = false
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tab.pageTitle)
+                                    .font(.subheadline.weight(tab.id == store.activeTabID ? .bold : .regular))
+                                    .lineLimit(1)
+                                Text(tab.isOnStartPage ? "Offline Start Page (0 msgs)" : tab.urlText)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if tab.id == store.activeTabID {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            store.closeTab(tab.id)
+                        } label: {
+                            Label("Close", systemImage: "xmark")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Tabs (\(store.tabs.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close All", role: .destructive) {
+                        store.closeAllTabs()
+                        addressInput = ""
+                        showTabsSheet = false
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack {
+                        Button {
+                            store.newTab()
+                            addressInput = ""
+                            showTabsSheet = false
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        Button("Done") { showTabsSheet = false }
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func shortcutEditorSheet(isNew: Bool) -> some View {
+        NavigationStack {
+            Form {
+                Section("Shortcut") {
+                    TextField("Name (e.g. News)", text: $shortcutTitleInput)
+                    TextField("URL (e.g. https://lite.cnn.com)", text: $shortcutURLInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                }
+            }
+            .navigationTitle(isNew ? "Add Shortcut" : "Edit Shortcut")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        showAddShortcut = false
+                        editingShortcut = nil
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if isNew {
+                            store.addShortcut(title: shortcutTitleInput, url: shortcutURLInput)
+                            showAddShortcut = false
+                        } else if var item = editingShortcut {
+                            item.title = shortcutTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            var u = shortcutURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !u.hasPrefix("http://") && !u.hasPrefix("https://") && !u.isEmpty {
+                                u = "https://" + u
+                            }
+                            item.url = u
+                            store.updateShortcut(item)
+                            editingShortcut = nil
+                        }
+                    }
+                    .disabled(shortcutTitleInput.trimmingCharacters(in: .whitespaces).isEmpty ||
+                              shortcutURLInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+private struct WaBrowserActiveTabView: View {
+    @ObservedObject var controller: WaTunnelAddOnController
+    @ObservedObject var store: WaBrowserStore
+    @ObservedObject var tab: WaBrowserTab
+
+    @Binding var addressInput: String
+    @Binding var showTabsSheet: Bool
+    @Binding var showAddShortcut: Bool
+    @Binding var editingShortcut: WaBrowserShortcut?
+    @Binding var shortcutTitleInput: String
+    @Binding var shortcutURLInput: String
+    let onDismiss: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button { model.goBack() } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 28, height: 32)
-                }
-                .disabled(!model.canGoBack)
-
-                Button { model.goForward() } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 28, height: 32)
-                }
-                .disabled(!model.canGoForward)
-
-                TextField("Search Google or enter URL", text: $model.urlText)
-                    .font(.footnote.monospaced())
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .submitLabel(.go)
-                    .onSubmit { model.navigate(model.urlText) }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.primary.opacity(0.06))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.18), lineWidth: 1))
-
-                Button { model.reloadOrStop() } label: {
-                    Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
-                        .frame(width: 28, height: 32)
-                }
-
-                Button("Done") { dismiss() }
-                    .font(.footnote.weight(.semibold))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(quickLinks, id: \.0) { item in
-                        Button(item.0) {
-                            model.navigate(item.1)
+            // Top Chrome: URL Bar + Live Speed Badge + Done
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: tab.isOnStartPage ? "magnifyingglass" : (tab.urlText.hasPrefix("https://") ? "lock.fill" : "globe"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        TextField("Search \(store.searchEngine.rawValue) or enter URL", text: $addressInput)
+                            .font(.footnote.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .submitLabel(.go)
+                            .onSubmit {
+                                openURL(addressInput)
+                            }
+                        if !addressInput.isEmpty {
+                            Button {
+                                addressInput = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.primary.opacity(0.06))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.18), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    Button("Done") { onDismiss() }
+                        .font(.footnote.weight(.semibold))
+                }
+
+                // Live Telemetry Strip (always visible: kbps + msgs + mode)
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(controller.stats.running ? Color.primary : Color.secondary.opacity(0.4))
+                            .frame(width: 6, height: 6)
+                        Text("↓ \(controller.stats.rxSpeedText)")
+                            .font(.caption2.monospaced().weight(.semibold))
+                        Text("↑ \(controller.stats.txSpeedText)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(controller.stats.messagesSent + controller.stats.messagesRecv) msgs")
                         .font(.caption2.monospaced())
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.primary.opacity(0.06))
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.16), lineWidth: 1))
-                        .foregroundStyle(Color.primary)
+                        .foregroundStyle(.secondary)
+                    if store.liteMode {
+                        Text("LITE")
+                            .font(.caption2.monospaced().weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary, lineWidth: 1))
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
 
-            if model.isLoading && model.progress < 1.0 {
-                ProgressView(value: model.progress)
+            if !tab.isOnStartPage && tab.isLoading && tab.progress < 1.0 {
+                ProgressView(value: tab.progress)
                     .progressViewStyle(.linear)
                     .tint(.primary)
             }
 
-            if !model.lastError.isEmpty {
-                Text(model.lastError)
+            if !tab.lastError.isEmpty {
+                Text(tab.lastError)
                     .font(.caption2.monospaced())
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(Color.primary.opacity(0.08))
             }
 
             Divider()
 
-            WaTunneledWebView(listenAddr: listenAddr, model: model)
-                .ignoresSafeArea(edges: .bottom)
+            // Main Content: 0-Byte Offline Start Page OR Active WKWebView
+            if tab.isOnStartPage {
+                offlineStartPage
+            } else if let wv = tab.webView {
+                WaTabWebViewHost(webView: wv)
+            } else {
+                offlineStartPage
+            }
+
+            Divider()
+
+            // Safari-Style Bottom Toolbar
+            HStack {
+                Button {
+                    tab.goBack()
+                    addressInput = tab.isOnStartPage ? "" : tab.urlText
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .disabled(tab.isOnStartPage)
+
+                Button {
+                    tab.goForward()
+                    addressInput = tab.isOnStartPage ? "" : tab.urlText
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .disabled(!tab.canGoForward && !(tab.isOnStartPage && tab.webView?.url != nil))
+
+                Button {
+                    tab.goHome()
+                    addressInput = ""
+                } label: {
+                    Image(systemName: tab.isOnStartPage ? "house.fill" : "house")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+
+                Button {
+                    store.liteMode.toggle()
+                } label: {
+                    Image(systemName: store.liteMode ? "bolt.fill" : "bolt")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+
+                Button {
+                    showTabsSheet = true
+                } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(Color.primary, lineWidth: 1.5)
+                            .frame(width: 20, height: 20)
+                        Text("\(store.tabs.count)")
+                            .font(.caption2.monospaced().weight(.bold))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                }
+
+                Button {
+                    tab.reloadOrStop()
+                } label: {
+                    Image(systemName: tab.isLoading ? "xmark" : "arrow.clockwise")
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .disabled(tab.isOnStartPage)
+            }
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
         }
+        .onChange(of: tab.urlText) { _, newVal in
+            if !tab.isOnStartPage {
+                addressInput = newVal
+            }
+        }
+        .onAppear {
+            addressInput = tab.isOnStartPage ? "" : tab.urlText
+        }
+    }
+
+    private var offlineStartPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("WABROWSER")
+                        .font(.caption.monospaced().weight(.bold))
+                    Text("Offline start page — 0 bytes sent until you open a link or search.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.05))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                // Shortcuts Header + Grid
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("SHORTCUTS")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            shortcutTitleInput = ""
+                            shortcutURLInput = ""
+                            showAddShortcut = true
+                        } label: {
+                            Label("Add", systemImage: "plus")
+                                .font(.caption.monospaced().weight(.semibold))
+                        }
+                        .foregroundStyle(Color.primary)
+                    }
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        ForEach(store.shortcuts) { sc in
+                            Button {
+                                openURL(sc.url)
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Text(String(sc.title.prefix(2)).uppercased())
+                                        .font(.headline.monospaced().weight(.bold))
+                                        .frame(width: 38, height: 38)
+                                        .background(Color.primary.opacity(0.08))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    Text(sc.title)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 6)
+                                .background(Color.primary.opacity(0.04))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .foregroundStyle(Color.primary)
+                            .contextMenu {
+                                Button("Edit") {
+                                    shortcutTitleInput = sc.title
+                                    shortcutURLInput = sc.url
+                                    editingShortcut = sc
+                                }
+                                Button("Delete", role: .destructive) {
+                                    store.deleteShortcut(sc.id)
+                                }
+                            }
+                        }
+                    }
+
+                    Text("Long-press any shortcut to edit or delete.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                // Default Search Engine Picker
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("DEFAULT SEARCH ENGINE")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(WaSearchEngine.allCases) { eng in
+                                Button(eng.rawValue) {
+                                    store.searchEngine = eng
+                                }
+                                .font(.caption.monospaced().weight(store.searchEngine == eng ? .bold : .regular))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(store.searchEngine == eng ? Color.primary : Color.primary.opacity(0.05))
+                                .foregroundStyle(store.searchEngine == eng ? Color(uiColor: .systemBackground) : Color.primary)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.18), lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                    }
+                }
+
+                // Data & Cache Controls
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("DATA & CACHE CONTROLS")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+
+                    Toggle(isOn: $store.liteMode) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Lite Mode (Block Images/Video/Fonts)")
+                                .font(.footnote.weight(.medium))
+                            Text("Cuts page weight & WhatsApp messages by ~70-90%")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.primary)
+
+                    Toggle(isOn: $store.aggressiveCache) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Strong Disk Cache")
+                                .font(.footnote.weight(.medium))
+                            Text("Serve saved pages locally without re-checking (Reload fetches fresh)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.primary)
+
+                    HStack(spacing: 10) {
+                        Button("Clear Cache") {
+                            store.clearWebCache()
+                        }
+                        .font(.caption.monospaced().weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.primary.opacity(0.06))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.2), lineWidth: 1))
+                        .foregroundStyle(Color.primary)
+
+                        Button("Reset Shortcuts") {
+                            store.resetShortcuts()
+                        }
+                        .font(.caption.monospaced())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.primary.opacity(0.04))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.16), lineWidth: 1))
+                        .foregroundStyle(Color.primary)
+                    }
+
+                    if !store.cacheStatusNote.isEmpty {
+                        Text(store.cacheStatusNote)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(12)
+                .background(Color.primary.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(16)
+        }
+    }
+
+    private func openURL(_ raw: String) {
+        tab.navigate(
+            rawInput: raw,
+            listenAddr: controller.listenAddr,
+            searchEngine: store.searchEngine,
+            aggressiveCache: store.aggressiveCache,
+            liteRuleList: store.activeLiteRuleList
+        )
+        addressInput = tab.urlText
     }
 }

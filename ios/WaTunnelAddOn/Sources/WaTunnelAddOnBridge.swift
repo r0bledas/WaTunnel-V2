@@ -18,11 +18,43 @@ struct AddOnTunnelStats: Codable {
     var cacheHits: Int64 = 0
     var activeStreams: Int = 0
     var listenAddr: String = "127.0.0.1:8080"
+    var rxKbps: Double = 0
+    var txKbps: Double = 0
+
+    enum CodingKeys: String, CodingKey {
+        case running, bytesIn, bytesOut, wireBytes, messagesSent, messagesRecv, cacheHits, activeStreams, listenAddr, rxKbps, txKbps
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        bytesIn = try c.decodeIfPresent(Int64.self, forKey: .bytesIn) ?? 0
+        bytesOut = try c.decodeIfPresent(Int64.self, forKey: .bytesOut) ?? 0
+        wireBytes = try c.decodeIfPresent(Int64.self, forKey: .wireBytes) ?? 0
+        messagesSent = try c.decodeIfPresent(Int64.self, forKey: .messagesSent) ?? 0
+        messagesRecv = try c.decodeIfPresent(Int64.self, forKey: .messagesRecv) ?? 0
+        cacheHits = try c.decodeIfPresent(Int64.self, forKey: .cacheHits) ?? 0
+        activeStreams = try c.decodeIfPresent(Int.self, forKey: .activeStreams) ?? 0
+        listenAddr = try c.decodeIfPresent(String.self, forKey: .listenAddr) ?? "127.0.0.1:8080"
+        rxKbps = try c.decodeIfPresent(Double.self, forKey: .rxKbps) ?? 0
+        txKbps = try c.decodeIfPresent(Double.self, forKey: .txKbps) ?? 0
+    }
 
     var ratioText: String {
         let totalRaw = bytesIn + bytesOut
         guard wireBytes > 0, totalRaw > 0 else { return "—" }
         return String(format: "%.1fx", Double(totalRaw) / Double(wireBytes))
+    }
+
+    var rxSpeedText: String { Self.formatKbps(rxKbps) }
+    var txSpeedText: String { Self.formatKbps(txKbps) }
+
+    static func formatKbps(_ kbps: Double) -> String {
+        if kbps < 1 { return "0 kbps" }
+        if kbps < 1000 { return "\(Int(kbps.rounded())) kbps" }
+        return String(format: "%.1f Mbps", kbps / 1000.0)
     }
 }
 
@@ -214,7 +246,7 @@ struct WaTunnelAddOnView: View {
             }
         }
         .fullScreenCover(isPresented: $showBrowser) {
-            WaTunnelBrowserView(listenAddr: controller.listenAddr)
+            WaTunnelBrowserView(controller: controller)
         }
     }
 
@@ -367,12 +399,12 @@ struct WaTunnelAddOnView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    statCard("SAVINGS", controller.stats.ratioText)
+                    statCard("DOWN SPEED", controller.stats.rxSpeedText)
+                    statCard("UP SPEED", controller.stats.txSpeedText)
                     statCard("STREAMS", "\(controller.stats.activeStreams)")
+                    statCard("WIRE BYTES", formatBytes(controller.stats.wireBytes))
                     statCard("MSGS SENT", "\(controller.stats.messagesSent)")
                     statCard("MSGS RECV", "\(controller.stats.messagesRecv)")
-                    statCard("WIRE BYTES", formatBytes(controller.stats.wireBytes))
-                    statCard("CACHE HITS", "\(controller.stats.cacheHits)")
                 }
             }
             .padding(16)

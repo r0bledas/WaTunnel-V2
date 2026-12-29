@@ -29,15 +29,17 @@ type Transport interface {
 
 // Stats holds live proxy & tunnel telemetry.
 type Stats struct {
-	Running       bool   `json:"running"`
-	BytesIn       int64  `json:"bytesIn"`
-	BytesOut      int64  `json:"bytesOut"`
-	WireBytes     int64  `json:"wireBytes"`
-	MessagesSent  int64  `json:"messagesSent"`
-	MessagesRecv  int64  `json:"messagesRecv"`
-	CacheHits     int64  `json:"cacheHits"`
-	ActiveStreams int    `json:"activeStreams"`
-	ListenAddr    string `json:"listenAddr"`
+	Running       bool    `json:"running"`
+	BytesIn       int64   `json:"bytesIn"`
+	BytesOut      int64   `json:"bytesOut"`
+	WireBytes     int64   `json:"wireBytes"`
+	MessagesSent  int64   `json:"messagesSent"`
+	MessagesRecv  int64   `json:"messagesRecv"`
+	CacheHits     int64   `json:"cacheHits"`
+	ActiveStreams int     `json:"activeStreams"`
+	ListenAddr    string  `json:"listenAddr"`
+	RxKbps        float64 `json:"rxKbps"`
+	TxKbps        float64 `json:"txKbps"`
 }
 
 type tcpStreamState struct {
@@ -53,12 +55,18 @@ type tcpStreamState struct {
 
 // Server is a local HTTP/HTTPS CONNECT/SOCKS5 proxy that multiplexes traffic into WAH2 frames.
 type Server struct {
-	addr      string
-	codec     *wah2.Codec
-	transport Transport
-	cache     *cache.Cache
-	pacer     *wah2.TokenBucketPacer
-	coalescer *wah2.BatchCoalescer
+	addr           string
+	codec          *wah2.Codec
+	transport      Transport
+	cache          *cache.Cache
+	pacer          *wah2.TokenBucketPacer
+	interactiveDur time.Duration
+	bulkDur        time.Duration
+
+	outMu    sync.Mutex
+	outQueue []wah2.Frame
+	outBytes int
+	outWake  chan struct{}
 
 	mu          sync.Mutex
 	listener    net.Listener
@@ -74,6 +82,8 @@ type Server struct {
 	messagesSent atomic.Int64
 	messagesRecv atomic.Int64
 	cacheHits    atomic.Int64
+	rxBps        atomic.Int64
+	txBps        atomic.Int64
 }
 
 // Config configures a local proxy Server.
@@ -94,23 +104,25 @@ func NewServer(cfg Config) *Server {
 		cfg.ListenAddr = "127.0.0.1:8080"
 	}
 	if cfg.InteractiveDur <= 0 {
-		cfg.InteractiveDur = 80 * time.Millisecond
+		cfg.InteractiveDur = 50 * time.Millisecond
 	}
 	if cfg.BulkDur <= 0 {
-		cfg.BulkDur = 250 * time.Millisecond
+		cfg.BulkDur = 180 * time.Millisecond
 	}
 	s := &Server{
-		addr:        cfg.ListenAddr,
-		codec:       cfg.Codec,
-		transport:   cfg.Transport,
-		cache:       cfg.Cache,
-		pacer:       wah2.NewTokenBucketPacer(cfg.PacerBurst, cfg.PacerInterval),
-		stopCh:      make(chan struct{}),
-		nextStream:  1,
-		httpWaiters: make(map[uint32]chan wah2.Frame),
-		tcpStreams:  make(map[uint32]*tcpStreamState),
+		addr:           cfg.ListenAddr,
+		codec:          cfg.Codec,
+		transport:      cfg.Transport,
+		cache:          cfg.Cache,
+		pacer:          wah2.NewTokenBucketPacer(cfg.PacerBurst, cfg.PacerInterval),
+		interactiveDur: cfg.InteractiveDur,
+		bulkDur:        cfg.BulkDur,
+		outWake:        make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
+		nextStream:     1,
+		httpWaiters:    make(map[uint32]chan wah2.Frame),
+		tcpStreams:     make(map[uint32]*tcpStreamState),
 	}
-	s.coalescer = wah2.NewBatchCoalescer(cfg.InteractiveDur, cfg.BulkDur, 24, s.flushFrames)
 	s.transport.SetReceiver(s.onIncomingTransport)
 	return s
 }
@@ -127,6 +139,8 @@ func (s *Server) Start() error {
 	s.running = true
 	s.mu.Unlock()
 
+	go s.outboundDrainLoop()
+	go s.speedMeterLoop()
 	go s.acceptLoop(ln)
 	return nil
 }
@@ -138,7 +152,7 @@ func (s *Server) Addr() string {
 	return s.addr
 }
 
-// Stop closes the listener and all active streams.
+// Stop closes the listener, sends a RESET_ALL signal to the exit node, and closes all streams.
 func (s *Server) Stop() {
 	s.mu.Lock()
 	if !s.running {
@@ -155,6 +169,22 @@ func (s *Server) Stop() {
 	s.tcpStreams = make(map[uint32]*tcpStreamState)
 	s.mu.Unlock()
 
+	// Drop queued outbound frames and tell T450 exit node to immediately kill all open streams
+	s.outMu.Lock()
+	s.outQueue = nil
+	s.outBytes = 0
+	s.outMu.Unlock()
+	resetWire := s.codec.Encode(wah2.Frame{
+		Type:     wah2.TypeCancel,
+		Flags:    wah2.FlagFin | wah2.FlagUrgent,
+		StreamID: 0,
+		Payload:  []byte(`{"reason":"reset_all"}`),
+	}, false)
+	_, txt, _ := wah2.PackTransport(resetWire)
+	if txt != "" {
+		_ = s.transport.SendText(txt)
+	}
+
 	if ln != nil {
 		_ = ln.Close()
 	}
@@ -163,7 +193,7 @@ func (s *Server) Stop() {
 	}
 }
 
-// Stats returns a live snapshot of proxy counters.
+// Stats returns a live snapshot of proxy counters and rolling throughput.
 func (s *Server) Stats() Stats {
 	s.mu.Lock()
 	running := s.running
@@ -180,6 +210,51 @@ func (s *Server) Stats() Stats {
 		CacheHits:     s.cacheHits.Load(),
 		ActiveStreams: active,
 		ListenAddr:    addr,
+		RxKbps:        float64(s.rxBps.Load()*8) / 1000.0,
+		TxKbps:        float64(s.txBps.Load()*8) / 1000.0,
+	}
+}
+
+func (s *Server) speedMeterLoop() {
+	type sample struct {
+		in  int64
+		out int64
+		ts  time.Time
+	}
+	var ring [5]sample
+	now := time.Now()
+	initSample := sample{in: s.bytesIn.Load(), out: s.bytesOut.Load(), ts: now}
+	for i := range ring {
+		ring[i] = initSample
+	}
+	idx := 0
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			s.rxBps.Store(0)
+			s.txBps.Store(0)
+			return
+		case t := <-ticker.C:
+			oldest := ring[idx]
+			cur := sample{in: s.bytesIn.Load(), out: s.bytesOut.Load(), ts: t}
+			ring[idx] = cur
+			idx = (idx + 1) % len(ring)
+			dt := cur.ts.Sub(oldest.ts).Seconds()
+			if dt > 0.1 {
+				rx := int64(float64(cur.in-oldest.in) / dt)
+				tx := int64(float64(cur.out-oldest.out) / dt)
+				if rx < 0 {
+					rx = 0
+				}
+				if tx < 0 {
+					tx = 0
+				}
+				s.rxBps.Store(rx)
+				s.txBps.Store(tx)
+			}
+		}
 	}
 }
 
@@ -194,22 +269,102 @@ func (s *Server) allocStreamID() uint32 {
 	return id
 }
 
-func (s *Server) flushFrames(frames []wah2.Frame) {
-	if len(frames) == 0 {
-		return
+func (s *Server) enqueueOut(f wah2.Frame) {
+	s.outMu.Lock()
+	s.outQueue = append(s.outQueue, f)
+	s.outBytes += len(f.Payload)
+	s.outMu.Unlock()
+	select {
+	case s.outWake <- struct{}{}:
+	default:
 	}
+}
+
+// outboundDrainLoop implements drain-after-pace batching: waits adaptive coalesce window,
+// acquires a pacer token, then drains ALL queued frames up to 2 MB (128 frames) into one WAH2 message.
+func (s *Server) outboundDrainLoop() {
+	const maxBatchFrames = 128
+	const maxBatchBytes = 2 * 1024 * 1024
+
+	for {
+		s.outMu.Lock()
+		empty := len(s.outQueue) == 0
+		urgent := false
+		for _, f := range s.outQueue {
+			if f.Flags&wah2.FlagUrgent != 0 {
+				urgent = true
+				break
+			}
+		}
+		curBytes := s.outBytes
+		s.outMu.Unlock()
+
+		if empty {
+			select {
+			case <-s.stopCh:
+				return
+			case <-s.outWake:
+				continue
+			}
+		}
+
+		// Short adaptive coalesce window unless buffer already large
+		if curBytes < 512*1024 {
+			delay := s.bulkDur
+			if urgent {
+				delay = s.interactiveDur
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-s.stopCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		if !s.pacer.Wait(s.stopCh) {
+			return
+		}
+
+		// Drain everything accumulated while pacing (up to 2 MB / 128 frames)
+		s.outMu.Lock()
+		n := 0
+		totalB := 0
+		for n < len(s.outQueue) && n < maxBatchFrames {
+			sz := len(s.outQueue[n].Payload)
+			if n > 0 && totalB+sz > maxBatchBytes {
+				break
+			}
+			totalB += sz
+			n++
+		}
+		batch := make([]wah2.Frame, n)
+		copy(batch, s.outQueue[:n])
+		s.outQueue = s.outQueue[n:]
+		s.outBytes -= totalB
+		if s.outBytes < 0 {
+			s.outBytes = 0
+		}
+		s.outMu.Unlock()
+
+		if len(batch) > 0 {
+			s.sendBatch(batch)
+		}
+	}
+}
+
+func (s *Server) sendBatch(frames []wah2.Frame) {
 	var wire []byte
 	if len(frames) == 1 {
-		wire = s.codec.Encode(frames[0], true)
+		comp := !(frames[0].Type == wah2.TypeData && wah2.LooksIncompressible(frames[0].Payload))
+		wire = s.codec.Encode(frames[0], comp)
 	} else {
 		var err error
 		wire, err = s.codec.EncodeBatch(frames, 0, 0, 0, 0)
 		if err != nil {
 			return
 		}
-	}
-	if !s.pacer.Wait(s.stopCh) {
-		return
 	}
 	kind, txt, doc := wah2.PackTransport(wire)
 	var err error
@@ -413,7 +568,7 @@ func (s *Server) handleHTTP(conn net.Conn, req *http.Request) {
 	s.httpWaiters[sid] = ch
 	s.mu.Unlock()
 
-	s.coalescer.Push(wah2.Frame{
+	s.enqueueOut(wah2.Frame{
 		Type:     wah2.TypeHTTPReq,
 		Flags:    wah2.FlagUrgent | wah2.FlagFin,
 		StreamID: sid,
@@ -538,7 +693,7 @@ func (s *Server) openTCPStream(conn net.Conn, host string, port int) (*tcpStream
 	s.mu.Unlock()
 
 	openPayload, _ := json.Marshal(map[string]any{"host": host, "port": port, "mode": "connect"})
-	s.coalescer.Push(wah2.Frame{
+	s.enqueueOut(wah2.Frame{
 		Type:     wah2.TypeOpen,
 		Flags:    wah2.FlagUrgent,
 		StreamID: sid,
@@ -563,7 +718,7 @@ func (s *Server) openTCPStream(conn net.Conn, host string, port int) (*tcpStream
 }
 
 func (s *Server) pumpClientToTunnel(st *tcpStreamState, br *bufio.Reader) {
-	buf := make([]byte, 16384)
+	buf := make([]byte, 65536)
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
@@ -574,7 +729,7 @@ func (s *Server) pumpClientToTunnel(st *tcpStreamState, br *bufio.Reader) {
 			st.txSeq++
 			st.mu.Unlock()
 			s.bytesOut.Add(int64(n))
-			s.coalescer.Push(wah2.Frame{
+			s.enqueueOut(wah2.Frame{
 				Type:     wah2.TypeData,
 				StreamID: st.id,
 				Seq:      seq,
@@ -594,7 +749,7 @@ func (s *Server) pumpClientToTunnel(st *tcpStreamState, br *bufio.Reader) {
 	delete(s.tcpStreams, st.id)
 	s.mu.Unlock()
 	if !wasClosed {
-		s.coalescer.Push(wah2.Frame{
+		s.enqueueOut(wah2.Frame{
 			Type:     wah2.TypeClose,
 			Flags:    wah2.FlagFin,
 			StreamID: st.id,

@@ -70,10 +70,14 @@ var incompressibleMagics = [][]byte{
 	{0xfd, '7', 'z', 'X', 'Z', 0x00},
 }
 
-// LooksIncompressible reports whether data starts with a known compressed format magic.
+// LooksIncompressible reports whether data starts with a known compressed format or TLS record magic.
 func LooksIncompressible(data []byte) bool {
 	if len(data) < 8 {
 		return false
+	}
+	// TLS record headers (ChangeCipherSpec 0x14 .. AppData 0x17, version 0x03 0x00..0x04)
+	if data[0] >= 0x14 && data[0] <= 0x17 && data[1] == 0x03 && data[2] <= 0x04 {
+		return true
 	}
 	for _, m := range incompressibleMagics {
 		if bytes.HasPrefix(data, m) {
@@ -324,8 +328,13 @@ func (c *Codec) EncodeBatch(frames []Frame, streamID uint32, seq, ack uint16, fl
 	binary.BigEndian.PutUint16(hdr2[:], uint16(len(frames)))
 	buf.Write(hdr2[:])
 	var len4 [4]byte
+	allIncompressible := true
 	for _, sub := range frames {
-		sw := c.Encode(sub, true)
+		subComp := !(sub.Type == TypeData && LooksIncompressible(sub.Payload))
+		if subComp {
+			allIncompressible = false
+		}
+		sw := c.Encode(sub, subComp)
 		binary.BigEndian.PutUint32(len4[:], uint32(len(sw)))
 		buf.Write(len4[:])
 		buf.Write(sw)
@@ -338,7 +347,7 @@ func (c *Codec) EncodeBatch(frames []Frame, streamID uint32, seq, ack uint16, fl
 		Ack:      ack,
 		Payload:  buf.Bytes(),
 	}
-	return c.Encode(outer, true), nil
+	return c.Encode(outer, !allIncompressible), nil
 }
 
 // DecodeBatch expands a BATCH frame (or returns a single-element slice for non-batch frames).

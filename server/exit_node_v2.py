@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -32,21 +33,118 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 import wah2  # noqa: E402
 
 ADBLOCK_DOMAINS = (
+    # Google / DoubleClick ads & analytics
     "doubleclick.net",
     "googlesyndication.com",
     "googleadservices.com",
     "google-analytics.com",
     "googletagmanager.com",
+    "googletagservices.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "tpc.googlesyndication.com",
+    "fundingchoicesmessages.google.com",
+    "analytics.google.com",
+    "crashlytics.com",
+    "app-measurement.com",
+    "firebaseinstallations.googleapis.com",
+    "firebaselogging.googleapis.com",
+    "firebaselogging-pa.googleapis.com",
+    # Social & cross-site trackers
     "connect.facebook.net",
+    "pixel.facebook.com",
+    "an.facebook.com",
     "analytics.tiktok.com",
+    "log-va.tiktokv.com",
     "ads-twitter.com",
+    "analytics.twitter.com",
+    "ads-api.twitter.com",
+    "static.ads-twitter.com",
+    "px.ads.linkedin.com",
+    "snap.licdn.com",
+    "tr.snapchat.com",
+    "sc-static.net",
+    "ct.pinterest.com",
+    "events.reddit.com",
+    "events.redditmedia.com",
+    # Ad networks & programmatic exchanges
     "adnxs.com",
+    "adsrvr.org",
+    "adsystem.com",
+    "amazon-adsystem.com",
+    "aax-us-east.amazon-adsystem.com",
     "scorecardresearch.com",
     "taboola.com",
     "outbrain.com",
     "criteo.com",
+    "criteo.net",
     "pubmatic.com",
     "rubiconproject.com",
+    "openx.net",
+    "casalemedia.com",
+    "indexww.com",
+    "bidswitch.net",
+    "smartadserver.com",
+    "media.net",
+    "yieldmo.com",
+    "sharethrough.com",
+    "triplelift.com",
+    "3lift.com",
+    "teads.tv",
+    "zemanta.com",
+    "mgid.com",
+    "revcontent.com",
+    "popads.net",
+    "propellerads.com",
+    "unityads.unity3d.com",
+    "applovin.com",
+    "vungle.com",
+    "ironsrc.com",
+    "chartboost.com",
+    "mopub.com",
+    "inmobi.com",
+    # Mobile & web telemetry / analytics / session replay / attribution
+    "sentry.io",
+    "bugsnag.com",
+    "datadoghq.com",
+    "browser-intake-datadoghq.com",
+    "newrelic.com",
+    "bam.nr-data.net",
+    "branch.io",
+    "app.link",
+    "appsflyer.com",
+    "adjust.com",
+    "kochava.com",
+    "singular.net",
+    "segment.io",
+    "segment.com",
+    "api.segment.io",
+    "mixpanel.com",
+    "amplitude.com",
+    "heapanalytics.com",
+    "hotjar.com",
+    "fullstory.com",
+    "clarity.ms",
+    "mouseflow.com",
+    "crazyegg.com",
+    "braze.com",
+    "onesignal.com",
+    "quantserve.com",
+    "omtrdc.net",
+    "demdex.net",
+    "everesttech.net",
+    "krxd.net",
+    "bluekai.com",
+    "exelator.com",
+    "chartbeat.com",
+    "chartbeat.net",
+    "parsely.com",
+    "optimizely.com",
+    "launchdarkly.com",
+    "cookielaw.org",
+    "onetrust.com",
+    "trustarc.com",
+    "quantcast.mgr.consensu.org",
 )
 
 
@@ -126,6 +224,84 @@ class _TcpStream:
             pass
 
 
+class _ChatOutQueue:
+    """Drain-after-pace outbound queue: accumulates up to 2 MB / 128 frames while pacer sleeps."""
+
+    MAX_BATCH_FRAMES = 128
+    MAX_BATCH_BYTES = 2 * 1024 * 1024
+
+    def __init__(
+        self,
+        chat_id: str,
+        node: "ExitNodeV2",
+        interactive_ms: int,
+        bulk_ms: int,
+    ):
+        self.chat_id = chat_id
+        self.node = node
+        self.interactive_s = interactive_ms / 1000.0
+        self.bulk_s = bulk_ms / 1000.0
+        self._cond = threading.Condition()
+        self._buf: collections.deque[wah2.Frame] = collections.deque()
+        self._bytes = 0
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def push(self, frame: wah2.Frame) -> None:
+        with self._cond:
+            self._buf.append(frame)
+            self._bytes += len(frame.payload or b"")
+            self._cond.notify()
+
+    def clear(self) -> int:
+        with self._cond:
+            dropped = len(self._buf)
+            self._buf.clear()
+            self._bytes = 0
+            return dropped
+
+    def wake(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        while not self.node._stop.is_set():
+            with self._cond:
+                while not self._buf and not self.node._stop.is_set():
+                    self._cond.wait(timeout=0.5)
+                if self.node._stop.is_set():
+                    return
+                urgent = any(f.flags & wah2.FLAG_URGENT for f in self._buf)
+                cur_bytes = self._bytes
+                if cur_bytes < 512 * 1024:
+                    delay = self.interactive_s if urgent else self.bulk_s
+                    deadline = time.monotonic() + delay
+                    while not self.node._stop.is_set() and self._bytes < 512 * 1024:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._cond.wait(timeout=rem)
+
+            if not self.node.pacer.wait(self.node._stop):
+                return
+
+            batch: List[wah2.Frame] = []
+            batch_bytes = 0
+            with self._cond:
+                while self._buf and len(batch) < self.MAX_BATCH_FRAMES:
+                    nxt = self._buf[0]
+                    sz = len(nxt.payload or b"")
+                    if batch and batch_bytes + sz > self.MAX_BATCH_BYTES:
+                        break
+                    self._buf.popleft()
+                    self._bytes = max(0, self._bytes - sz)
+                    batch.append(nxt)
+                    batch_bytes += sz
+
+            if batch:
+                self.node._send_batch(self.chat_id, batch)
+
+
 class ExitNodeV2:
     """Core WAH2 exit node engine (transport-agnostic for easy E2E loopback testing)."""
 
@@ -137,10 +313,11 @@ class ExitNodeV2:
         download_media_fn: Optional[Callable[[dict], bytes]] = None,
         allowed_chats: Optional[List[str]] = None,
         adblock: bool = True,
-        interactive_ms: int = 80,
-        bulk_ms: int = 250,
+        interactive_ms: int = 50,
+        bulk_ms: int = 180,
         pacer_burst: int = 4,
         pacer_interval_s: float = 0.8,
+        stream_idle_s: float = 30.0,
     ):
         self.codec = codec
         self.send_text_fn = send_text_fn
@@ -152,12 +329,13 @@ class ExitNodeV2:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._streams: Dict[Tuple[str, int], _TcpStream] = {}
-        self._coalescers: Dict[str, wah2.CoalesceQueue] = {}
+        self._out_queues: Dict[str, _ChatOutQueue] = {}
         self._seen_ids: List[str] = []
         self._seen_set = set()
         self._sent_hashes: Dict[str, float] = {}
         self._interactive_ms = interactive_ms
         self._bulk_ms = bulk_ms
+        self._stream_idle_s = stream_idle_s
         self._opener = urllib.request.build_opener(_NoRedirectHandler)
 
         self._tx_seq = 0
@@ -176,30 +354,29 @@ class ExitNodeV2:
         with self._lock:
             streams = list(self._streams.values())
             self._streams.clear()
+            queues = list(self._out_queues.values())
         for st in streams:
             st.close()
+        for q in queues:
+            q.wake()
 
-    def _get_coalescer(self, chat_id: str) -> wah2.CoalesceQueue:
+    def _get_out_queue(self, chat_id: str) -> _ChatOutQueue:
         with self._lock:
-            cq = self._coalescers.get(chat_id)
-            if cq is None:
-                cq = wah2.CoalesceQueue(
-                    flush_fn=lambda frames, cid=chat_id: self._flush_frames(cid, frames),
-                    interactive_ms=self._interactive_ms,
-                    bulk_ms=self._bulk_ms,
-                    max_batch=24,
-                )
-                self._coalescers[chat_id] = cq
-            return cq
+            q = self._out_queues.get(chat_id)
+            if q is None:
+                q = _ChatOutQueue(chat_id, self, self._interactive_ms, self._bulk_ms)
+                self._out_queues[chat_id] = q
+            return q
 
     def _enqueue_out(self, chat_id: str, frame: wah2.Frame) -> None:
-        self._get_coalescer(chat_id).push(frame)
+        self._get_out_queue(chat_id).push(frame)
 
-    def _flush_frames(self, chat_id: str, frames: List[wah2.Frame]) -> None:
+    def _send_batch(self, chat_id: str, frames: List[wah2.Frame]) -> None:
         if not frames or self._stop.is_set():
             return
         if len(frames) == 1:
-            wire = self.codec.encode(frames[0], compress=True)
+            comp = not (frames[0].frame_type == wah2.TYPE_DATA and wah2.looks_incompressible(frames[0].payload))
+            wire = self.codec.encode(frames[0], compress=comp)
         else:
             with self._lock:
                 self._tx_seq = (self._tx_seq + 1) & 0xFFFF
@@ -207,8 +384,6 @@ class ExitNodeV2:
             wire = self.codec.encode_batch(frames, stream_id=0, seq=bseq, ack=0)
 
         kind, packed = wah2.pack_transport(wire)
-        if not self.pacer.wait(self._stop):
-            return
         wire_hash = hashlib.sha256(wire).hexdigest()
         now = time.time()
         with self._lock:
@@ -269,6 +444,8 @@ class ExitNodeV2:
                 threading.Thread(target=self._handle_open, args=(chat_id, sub), daemon=True).start()
             elif sub.frame_type == wah2.TYPE_DATA:
                 self._handle_data(chat_id, sub)
+            elif sub.frame_type == wah2.TYPE_CANCEL and sub.stream_id == 0:
+                self._handle_reset_all(chat_id)
             elif sub.frame_type in (wah2.TYPE_CLOSE, wah2.TYPE_CANCEL):
                 self._handle_close(chat_id, sub)
 
@@ -369,14 +546,31 @@ class ExitNodeV2:
         threading.Thread(target=self._tcp_pump, args=(key, st), daemon=True).start()
 
     def _tcp_pump(self, key: Tuple[str, int], st: _TcpStream) -> None:
+        suppress_close = False
         try:
             while not self._stop.is_set() and not st.closed:
                 rlist, _, _ = select.select([st.sock], [], [], 0.5)
                 if not rlist:
+                    if self._stream_idle_s > 0 and (time.time() - st.last_active) > self._stream_idle_s:
+                        break
                     continue
-                chunk = st.sock.recv(16384)
-                if not chunk:
+                first = st.sock.recv(65536)
+                if not first:
                     break
+                # Opportunistically drain any immediately ready bytes up to 256 KB into one DATA frame
+                parts = [first]
+                total = len(first)
+                while total < 262144 and not st.closed:
+                    r2, _, _ = select.select([st.sock], [], [], 0.0)
+                    if not r2:
+                        break
+                    more = st.sock.recv(65536)
+                    if not more:
+                        st.close()
+                        break
+                    parts.append(more)
+                    total += len(more)
+                chunk = b"".join(parts) if len(parts) > 1 else first
                 st.last_active = time.time()
                 self._enqueue_out(
                     st.chat_id,
@@ -385,14 +579,18 @@ class ExitNodeV2:
         except OSError:
             pass
         finally:
+            was_closed = st.closed
             st.close()
             with self._lock:
                 if self._streams.get(key) is st:
                     self._streams.pop(key, None)
-            self._enqueue_out(
-                st.chat_id,
-                wah2.Frame(wah2.TYPE_CLOSE, b'{"reason":"eof"}', st.stream_id, st.next_seq(), st.last_ack, wah2.FLAG_FIN),
-            )
+                else:
+                    suppress_close = was_closed
+            if not suppress_close and not self._stop.is_set():
+                self._enqueue_out(
+                    st.chat_id,
+                    wah2.Frame(wah2.TYPE_CLOSE, b'{"reason":"eof"}', st.stream_id, st.next_seq(), st.last_ack, wah2.FLAG_FIN),
+                )
 
     def _handle_data(self, chat_id: str, frame: wah2.Frame) -> None:
         with self._lock:
@@ -406,6 +604,20 @@ class ExitNodeV2:
             st = self._streams.pop((chat_id, frame.stream_id), None)
         if st:
             st.close()
+
+    def _handle_reset_all(self, chat_id: str) -> None:
+        to_close: List[_TcpStream] = []
+        with self._lock:
+            keys = [k for k in self._streams.keys() if k[0] == chat_id]
+            for k in keys:
+                st = self._streams.pop(k, None)
+                if st:
+                    to_close.append(st)
+            q = self._out_queues.get(chat_id)
+        for st in to_close:
+            st.close()
+        dropped = q.clear() if q else 0
+        print(f"[ExitNodeV2] RESET_ALL for {chat_id}: closed {len(to_close)} streams, dropped {dropped} queued frames", flush=True)
 
 
 def _make_waha_senders(waha_url: str, api_key: str, session: str):

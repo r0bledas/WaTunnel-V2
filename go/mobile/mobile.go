@@ -58,10 +58,10 @@ func StartEngine(dbDir, listenAddr, targetJID, hmacSecret string) error {
 		Codec:          codec,
 		Transport:      tr,
 		Cache:          httpCache,
-		InteractiveDur: 80 * time.Millisecond,
-		BulkDur:        250 * time.Millisecond,
-		PacerBurst:     2,
-		PacerInterval:  1500 * time.Millisecond,
+		InteractiveDur: 50 * time.Millisecond,
+		BulkDur:        180 * time.Millisecond,
+		PacerBurst:     4,
+		PacerInterval:  900 * time.Millisecond,
 	})
 	if err := srv.Start(); err != nil {
 		codec.Close()

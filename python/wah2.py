@@ -80,6 +80,9 @@ DEFAULT_DICT_PATH = os.path.join(
 def looks_incompressible(data: bytes) -> bool:
     if len(data) < 8:
         return False
+    # TLS record headers (ChangeCipherSpec 0x14, Alert 0x15, Handshake 0x16, AppData 0x17 + TLS 1.0-1.3 0x03 0x00..0x04)
+    if data[0] in (0x14, 0x15, 0x16, 0x17) and data[1] == 0x03 and data[2] <= 0x04:
+        return True
     for magic in _INCOMPRESSIBLE_MAGIC:
         if data.startswith(magic):
             return True
@@ -224,11 +227,15 @@ class Codec:
         if len(frames) > 0xFFFF:
             raise ValueError("Too many subframes in BATCH")
         parts = [struct.pack("!H", len(frames))]
+        all_incompressible = True
         for sub in frames:
-            sub_wire = self.encode(sub, compress=True)
+            sub_comp = not (sub.frame_type == TYPE_DATA and looks_incompressible(sub.payload))
+            if sub_comp:
+                all_incompressible = False
+            sub_wire = self.encode(sub, compress=sub_comp)
             parts.append(struct.pack("!I", len(sub_wire)))
             parts.append(sub_wire)
-        # Compress the outer batch envelope too (gains cross-frame redundancy across HTTP headers)
+        # Skip outer Zstd burn when every subframe is already incompressible TLS/media ciphertext
         outer = Frame(
             frame_type=TYPE_BATCH,
             flags=flags,
@@ -237,7 +244,7 @@ class Codec:
             ack=ack,
             payload=b"".join(parts),
         )
-        return self.encode(outer, compress=True)
+        return self.encode(outer, compress=not all_incompressible)
 
     def decode_batch(self, batch_frame: Frame) -> List[Frame]:
         if batch_frame.frame_type != TYPE_BATCH:
