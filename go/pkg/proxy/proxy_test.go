@@ -18,11 +18,12 @@ import (
 )
 
 type mockLoopbackTransport struct {
-	codec      *wah2.Codec
-	mu         sync.Mutex
-	recvFn     func(kind, text string, doc []byte)
-	httpCalls  atomic.Int32
-	echoServer net.Listener
+	codec           *wah2.Codec
+	mu              sync.Mutex
+	recvFn          func(kind, text string, doc []byte)
+	httpCalls       atomic.Int32
+	zeroRTTBatches  atomic.Int32
+	echoServer      net.Listener
 }
 
 func (m *mockLoopbackTransport) SetReceiver(fn func(kind, text string, doc []byte)) {
@@ -49,6 +50,18 @@ func (m *mockLoopbackTransport) handle(wire []byte) {
 	subs, err := m.codec.DecodeBatch(outer)
 	if err != nil {
 		return
+	}
+	hasOpen, hasData0 := false, false
+	for _, f := range subs {
+		if f.Type == wah2.TypeOpen {
+			hasOpen = true
+		}
+		if f.Type == wah2.TypeData && f.Seq == 0 {
+			hasData0 = true
+		}
+	}
+	if hasOpen && hasData0 {
+		m.zeroRTTBatches.Add(1)
 	}
 	for _, f := range subs {
 		switch f.Type {
@@ -166,5 +179,8 @@ func TestProxyHTTPCacheAndConnect(t *testing.T) {
 	st := srv.Stats()
 	if st.CacheHits != 1 {
 		t.Fatalf("expected 1 cache hit, got %d", st.CacheHits)
+	}
+	if tr.zeroRTTBatches.Load() < 1 {
+		t.Fatalf("expected OPEN + DATA(seq=0) to coalesce into a single 0-RTT batch, got 0")
 	}
 }

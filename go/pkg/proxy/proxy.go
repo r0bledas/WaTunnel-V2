@@ -611,14 +611,41 @@ func (s *Server) handleConnect(conn net.Conn, br *bufio.Reader, hostPort string)
 	if port <= 0 {
 		port = 443
 	}
-	st, ok := s.openTCPStream(conn, host, port)
-	if !ok {
-		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+	// 0-RTT Speculative CONNECT: register stream, enqueue OPEN, and reply 200 immediately
+	// so the client's TLS ClientHello arrives ~1ms later and coalesces into the SAME WhatsApp
+	// message as OPEN (eliminating 1 full WhatsApp round trip per HTTPS connection).
+	st := s.registerTCPStreamSpeculative(conn, host, port)
+	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		_ = conn.Close()
+		s.mu.Lock()
+		delete(s.tcpStreams, st.id)
+		s.mu.Unlock()
 		return
 	}
-	_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 	s.pumpClientToTunnel(st, br)
+}
+
+func (s *Server) registerTCPStreamSpeculative(conn net.Conn, host string, port int) *tcpStreamState {
+	sid := s.allocStreamID()
+	st := &tcpStreamState{
+		id:     sid,
+		conn:   conn,
+		rxBuf:  make(map[uint16][]byte),
+		openCh: make(chan bool, 1),
+	}
+	s.mu.Lock()
+	s.tcpStreams[sid] = st
+	s.mu.Unlock()
+
+	openPayload, _ := json.Marshal(map[string]any{"host": host, "port": port, "mode": "connect"})
+	s.enqueueOut(wah2.Frame{
+		Type:     wah2.TypeOpen,
+		Flags:    wah2.FlagUrgent,
+		StreamID: sid,
+		Seq:      0,
+		Payload:  openPayload,
+	})
+	return st
 }
 
 func (s *Server) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
@@ -729,8 +756,14 @@ func (s *Server) pumpClientToTunnel(st *tcpStreamState, br *bufio.Reader) {
 			st.txSeq++
 			st.mu.Unlock()
 			s.bytesOut.Add(int64(n))
+			flags := uint8(0)
+			if seq == 0 {
+				// First chunk (e.g. TLS ClientHello) is latency-critical for 0-RTT handshake
+				flags = wah2.FlagUrgent
+			}
 			s.enqueueOut(wah2.Frame{
 				Type:     wah2.TypeData,
+				Flags:    flags,
 				StreamID: st.id,
 				Seq:      seq,
 				Payload:  chunk,

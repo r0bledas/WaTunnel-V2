@@ -3,7 +3,7 @@ import WebKit
 import Network
 
 // ---------------------------------------------------------------------------
-// Persisted Shortcuts & Search Engine Models
+// Persisted Shortcuts, History & Search Engine Models
 // ---------------------------------------------------------------------------
 
 struct WaBrowserShortcut: Identifiable, Codable, Equatable {
@@ -18,6 +18,13 @@ struct WaBrowserShortcut: Identifiable, Codable, Equatable {
         WaBrowserShortcut(title: "Instagram", url: "https://www.instagram.com"),
         WaBrowserShortcut(title: "My IP", url: "https://httpbin.org/ip"),
     ]
+}
+
+struct WaBrowserHistoryItem: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var title: String
+    var url: String
+    var date: Date = Date()
 }
 
 enum WaSearchEngine: String, CaseIterable, Identifiable {
@@ -40,26 +47,44 @@ enum WaSearchEngine: String, CaseIterable, Identifiable {
 }
 
 // ---------------------------------------------------------------------------
-// Lite Mode WKContentRuleList JSON (blocks heavy media/fonts/trackers)
+// Independent WKContentRuleLists:
+//   1. Tracker-Only AdBlock (ON by default — keeps 100% of live JS/images/UI)
+//   2. Lite Mode (optional — blocks heavy images/video/webfonts)
 // ---------------------------------------------------------------------------
 
-private let kWaLiteModeRulesJSON = """
+private let kWaTrackerOnlyRulesJSON = """
 [
-  {
-    "trigger": { "url-filter": ".*", "resource-type": ["image", "media", "font"] },
-    "action": { "type": "block" }
-  },
   {
     "trigger": {
       "url-filter": ".*",
       "if-domain": [
         "*doubleclick.net", "*googlesyndication.com", "*google-analytics.com",
-        "*googletagmanager.com", "*googleadservices.com", "*adservice.google.com",
-        "*connect.facebook.net", "*taboola.com", "*outbrain.com", "*criteo.com",
-        "*scorecardresearch.com", "*hotjar.com", "*fullstory.com", "*segment.io",
-        "*mixpanel.com", "*amplitude.com", "*sentry.io", "*clarity.ms"
+        "*googletagmanager.com", "*googletagservices.com", "*googleadservices.com",
+        "*adservice.google.com", "*pagead2.googlesyndication.com", "*tpc.googlesyndication.com",
+        "*fundingchoicesmessages.google.com", "*analytics.google.com", "*app-measurement.com",
+        "*connect.facebook.net", "*pixel.facebook.com", "*an.facebook.com",
+        "*analytics.tiktok.com", "*ads-twitter.com", "*analytics.twitter.com",
+        "*px.ads.linkedin.com", "*tr.snapchat.com", "*ct.pinterest.com",
+        "*adnxs.com", "*adsrvr.org", "*amazon-adsystem.com", "*scorecardresearch.com",
+        "*taboola.com", "*outbrain.com", "*criteo.com", "*criteo.net",
+        "*pubmatic.com", "*rubiconproject.com", "*openx.net", "*casalemedia.com",
+        "*indexww.com", "*bidswitch.net", "*smartadserver.com", "*teads.tv",
+        "*hotjar.com", "*fullstory.com", "*clarity.ms", "*segment.io", "*segment.com",
+        "*mixpanel.com", "*amplitude.com", "*sentry.io", "*bugsnag.com",
+        "*branch.io", "*appsflyer.com", "*adjust.com", "*braze.com", "*onesignal.com",
+        "*quantserve.com", "*omtrdc.net", "*demdex.net", "*optimizely.com",
+        "*cookielaw.org", "*onetrust.com", "*chartbeat.com", "*parsely.com"
       ]
     },
+    "action": { "type": "block" }
+  }
+]
+"""
+
+private let kWaLiteMediaRulesJSON = """
+[
+  {
+    "trigger": { "url-filter": ".*", "resource-type": ["image", "media", "font"] },
     "action": { "type": "block" }
   }
 ]
@@ -70,7 +95,7 @@ private let kWaLiteModeRulesJSON = """
 // ---------------------------------------------------------------------------
 
 @MainActor
-final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate {
+final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
 
     @Published var isOnStartPage: Bool = true
@@ -83,19 +108,22 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
     @Published var lastError: String = ""
 
     fileprivate var webView: WKWebView?
+    var onOpenNewTab: ((URLRequest) -> Void)?
+    var onRecordHistory: ((String, String) -> Void)?
+
     private var progressObs: NSKeyValueObservation?
     private var titleObs: NSKeyValueObservation?
     private var backObs: NSKeyValueObservation?
     private var fwdObs: NSKeyValueObservation?
     private var loadingObs: NSKeyValueObservation?
 
-    func ensureWebView(listenAddr: String, liteRuleList: WKContentRuleList?) -> WKWebView {
+    func ensureWebView(listenAddr: String, ruleLists: [WKContentRuleList]) -> WKWebView {
         if let existing = webView {
             return existing
         }
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
-        if let rl = liteRuleList {
+        for rl in ruleLists {
             config.userContentController.add(rl)
         }
 
@@ -116,6 +144,7 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = self
+        wv.uiDelegate = self
 
         progressObs = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] w, _ in
             Task { @MainActor in self?.progress = w.estimatedProgress }
@@ -139,18 +168,32 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
         return wv
     }
 
-    func applyLiteRuleList(_ ruleList: WKContentRuleList?) {
+    func applyRuleLists(_ ruleLists: [WKContentRuleList]) {
         guard let uc = webView?.configuration.userContentController else { return }
         uc.removeAllContentRuleLists()
-        if let rl = ruleList {
+        for rl in ruleLists {
             uc.add(rl)
         }
     }
 
-    func navigate(rawInput: String, listenAddr: String, searchEngine: WaSearchEngine, aggressiveCache: Bool, liteRuleList: WKContentRuleList?) {
+    func loadRequest(_ req: URLRequest, listenAddr: String, aggressiveCache: Bool, ruleLists: [WKContentRuleList]) {
+        guard let url = req.url else { return }
+        lastError = ""
+        let wv = ensureWebView(listenAddr: listenAddr, ruleLists: ruleLists)
+        isOnStartPage = false
+        urlText = url.absoluteString
+        if pageTitle == "Start Page" {
+            pageTitle = url.host ?? url.absoluteString
+        }
+        var mutableReq = req
+        mutableReq.cachePolicy = aggressiveCache ? .returnCacheDataElseLoad : .useProtocolCachePolicy
+        mutableReq.timeoutInterval = 45
+        wv.load(mutableReq)
+    }
+
+    func navigate(rawInput: String, listenAddr: String, searchEngine: WaSearchEngine, aggressiveCache: Bool, ruleLists: [WKContentRuleList]) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        lastError = ""
 
         let targetURL: URL?
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
@@ -162,15 +205,7 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
         }
 
         guard let url = targetURL else { return }
-        let wv = ensureWebView(listenAddr: listenAddr, liteRuleList: liteRuleList)
-        isOnStartPage = false
-        urlText = url.absoluteString
-        if pageTitle == "Start Page" {
-            pageTitle = url.host ?? url.absoluteString
-        }
-        let policy: URLRequest.CachePolicy = aggressiveCache ? .returnCacheDataElseLoad : .useProtocolCachePolicy
-        let req = URLRequest(url: url, cachePolicy: policy, timeoutInterval: 45)
-        wv.load(req)
+        loadRequest(URLRequest(url: url), listenAddr: listenAddr, aggressiveCache: aggressiveCache, ruleLists: ruleLists)
     }
 
     func goHome() {
@@ -205,7 +240,6 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
         if isLoading {
             webView?.stopLoading()
         } else {
-            // Explicit Reload bypasses local disk cache to fetch fresh content
             webView?.reloadFromOrigin()
         }
     }
@@ -213,6 +247,13 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if let s = webView.url?.absoluteString { self.urlText = s }
         self.lastError = ""
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let s = webView.url?.absoluteString, !s.isEmpty {
+            let t = (webView.title?.isEmpty == false) ? webView.title! : (webView.url?.host ?? s)
+            onRecordHistory?(t, s)
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -226,28 +267,45 @@ final class WaBrowserTab: NSObject, ObservableObject, Identifiable, WKNavigation
         if nsErr.code == NSURLErrorCancelled { return }
         self.lastError = error.localizedDescription
     }
+
+    // Support target="_blank" and "Open in New Tab" links cleanly
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            onOpenNewTab?(navigationAction.request)
+        }
+        return nil
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Shared Browser Store (persists shortcuts, search engine, tabs, Lite Mode)
+// Shared Browser Store (persists shortcuts, history, search engine, rule toggles)
 // ---------------------------------------------------------------------------
 
 @MainActor
 final class WaBrowserStore: ObservableObject {
     static let shared = WaBrowserStore()
 
-    @Published var tabs: [WaBrowserTab]
-    @Published var activeTabID: UUID
+    @Published var tabs: [WaBrowserTab] = []
+    @Published var activeTabID: UUID = UUID()
     @Published var shortcuts: [WaBrowserShortcut] {
         didSet { saveShortcuts() }
+    }
+    @Published var history: [WaBrowserHistoryItem] {
+        didSet { saveHistory() }
     }
     @Published var searchEngine: WaSearchEngine {
         didSet { UserDefaults.standard.set(searchEngine.rawValue, forKey: "WaTunnelV2.searchEngine") }
     }
+    @Published var blockTrackers: Bool {
+        didSet {
+            UserDefaults.standard.set(blockTrackers, forKey: "WaTunnelV2.blockTrackers")
+            syncRuleLists()
+        }
+    }
     @Published var liteMode: Bool {
         didSet {
             UserDefaults.standard.set(liteMode, forKey: "WaTunnelV2.liteMode")
-            syncLiteRules()
+            syncRuleLists()
         }
     }
     @Published var aggressiveCache: Bool {
@@ -255,13 +313,11 @@ final class WaBrowserStore: ObservableObject {
     }
     @Published var cacheStatusNote: String = ""
 
+    private var compiledTrackerRuleList: WKContentRuleList?
     private var compiledLiteRuleList: WKContentRuleList?
+    private var currentListenAddr: String = "127.0.0.1:8080"
 
     private init() {
-        let firstTab = WaBrowserTab()
-        self.tabs = [firstTab]
-        self.activeTabID = firstTab.id
-
         let ud = UserDefaults.standard
         if let data = ud.data(forKey: "WaTunnelV2.browserShortcuts"),
            let decoded = try? JSONDecoder().decode([WaBrowserShortcut].self, from: data),
@@ -271,11 +327,24 @@ final class WaBrowserStore: ObservableObject {
             self.shortcuts = WaBrowserShortcut.defaults
         }
 
+        if let hdata = ud.data(forKey: "WaTunnelV2.browserHistory"),
+           let hdec = try? JSONDecoder().decode([WaBrowserHistoryItem].self, from: hdata) {
+            self.history = hdec
+        } else {
+            self.history = []
+        }
+
         if let rawEngine = ud.string(forKey: "WaTunnelV2.searchEngine"),
            let eng = WaSearchEngine(rawValue: rawEngine) {
             self.searchEngine = eng
         } else {
             self.searchEngine = .ddgLite
+        }
+
+        if ud.object(forKey: "WaTunnelV2.blockTrackers") == nil {
+            self.blockTrackers = true
+        } else {
+            self.blockTrackers = ud.bool(forKey: "WaTunnelV2.blockTrackers")
         }
 
         self.liteMode = ud.bool(forKey: "WaTunnelV2.liteMode")
@@ -285,19 +354,45 @@ final class WaBrowserStore: ObservableObject {
             self.aggressiveCache = ud.bool(forKey: "WaTunnelV2.aggressiveCache")
         }
 
-        compileLiteRulesIfNeeded()
+        let first = makeWiredTab()
+        self.tabs = [first]
+        self.activeTabID = first.id
+
+        compileRuleLists()
+    }
+
+    func setListenAddr(_ addr: String) {
+        currentListenAddr = addr
     }
 
     var activeTab: WaBrowserTab {
         tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
     }
 
-    var activeLiteRuleList: WKContentRuleList? {
-        liteMode ? compiledLiteRuleList : nil
+    var activeRuleLists: [WKContentRuleList] {
+        var lists: [WKContentRuleList] = []
+        if blockTrackers, let tr = compiledTrackerRuleList { lists.append(tr) }
+        if liteMode, let lm = compiledLiteRuleList { lists.append(lm) }
+        return lists
+    }
+
+    private func makeWiredTab() -> WaBrowserTab {
+        let t = WaBrowserTab()
+        t.onOpenNewTab = { [weak self] req in
+            guard let self else { return }
+            let nt = self.makeWiredTab()
+            self.tabs.append(nt)
+            self.activeTabID = nt.id
+            nt.loadRequest(req, listenAddr: self.currentListenAddr, aggressiveCache: self.aggressiveCache, ruleLists: self.activeRuleLists)
+        }
+        t.onRecordHistory = { [weak self] title, url in
+            self?.recordHistory(title: title, url: url)
+        }
+        return t
     }
 
     func newTab() {
-        let t = WaBrowserTab()
+        let t = makeWiredTab()
         tabs.append(t)
         activeTabID = t.id
     }
@@ -308,7 +403,7 @@ final class WaBrowserStore: ObservableObject {
             tabs.remove(at: idx)
         }
         if tabs.isEmpty {
-            let fresh = WaBrowserTab()
+            let fresh = makeWiredTab()
             tabs = [fresh]
             activeTabID = fresh.id
         } else if !tabs.contains(where: { $0.id == activeTabID }) {
@@ -318,9 +413,26 @@ final class WaBrowserStore: ObservableObject {
 
     func closeAllTabs() {
         for t in tabs { t.webView?.stopLoading() }
-        let fresh = WaBrowserTab()
+        let fresh = makeWiredTab()
         tabs = [fresh]
         activeTabID = fresh.id
+    }
+
+    func recordHistory(title: String, url: String) {
+        if let first = history.first, first.url == url {
+            if first.title != title {
+                history[0].title = title
+            }
+            return
+        }
+        history.insert(WaBrowserHistoryItem(title: title, url: url), at: 0)
+        if history.count > 50 {
+            history = Array(history.prefix(50))
+        }
+    }
+
+    func clearHistory() {
+        history = []
     }
 
     func addShortcut(title: String, url: String) {
@@ -362,22 +474,37 @@ final class WaBrowserStore: ObservableObject {
         }
     }
 
-    private func compileLiteRulesIfNeeded() {
+    private func saveHistory() {
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: "WaTunnelV2.browserHistory")
+        }
+    }
+
+    private func compileRuleLists() {
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "WaTunnelLiteRulesV1",
-            encodedContentRuleList: kWaLiteModeRulesJSON
+            forIdentifier: "WaTunnelTrackerRulesV1",
+            encodedContentRuleList: kWaTrackerOnlyRulesJSON
+        ) { [weak self] list, _ in
+            Task { @MainActor in
+                self?.compiledTrackerRuleList = list
+                self?.syncRuleLists()
+            }
+        }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "WaTunnelLiteMediaRulesV1",
+            encodedContentRuleList: kWaLiteMediaRulesJSON
         ) { [weak self] list, _ in
             Task { @MainActor in
                 self?.compiledLiteRuleList = list
-                self?.syncLiteRules()
+                self?.syncRuleLists()
             }
         }
     }
 
-    private func syncLiteRules() {
-        let rl = activeLiteRuleList
+    private func syncRuleLists() {
+        let lists = activeRuleLists
         for t in tabs {
-            t.applyLiteRuleList(rl)
+            t.applyRuleLists(lists)
         }
     }
 }
@@ -426,6 +553,7 @@ struct WaTunnelBrowserView: View {
 
     @State private var addressInput: String = ""
     @State private var showTabsSheet: Bool = false
+    @State private var showHistorySheet: Bool = false
     @State private var showAddShortcut: Bool = false
     @State private var editingShortcut: WaBrowserShortcut?
     @State private var shortcutTitleInput: String = ""
@@ -438,14 +566,21 @@ struct WaTunnelBrowserView: View {
             tab: store.activeTab,
             addressInput: $addressInput,
             showTabsSheet: $showTabsSheet,
+            showHistorySheet: $showHistorySheet,
             showAddShortcut: $showAddShortcut,
             editingShortcut: $editingShortcut,
             shortcutTitleInput: $shortcutTitleInput,
             shortcutURLInput: $shortcutURLInput,
             onDismiss: { dismiss() }
         )
+        .onAppear {
+            store.setListenAddr(controller.listenAddr)
+        }
         .sheet(isPresented: $showTabsSheet) {
             tabsSheet
+        }
+        .sheet(isPresented: $showHistorySheet) {
+            historySheet
         }
         .sheet(isPresented: $showAddShortcut) {
             shortcutEditorSheet(isNew: true)
@@ -517,6 +652,62 @@ struct WaTunnelBrowserView: View {
         .presentationDetents([.medium, .large])
     }
 
+    private var historySheet: some View {
+        NavigationStack {
+            Group {
+                if store.history.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("No history yet")
+                            .font(.subheadline.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(store.history) { item in
+                            Button {
+                                store.activeTab.navigate(
+                                    rawInput: item.url,
+                                    listenAddr: controller.listenAddr,
+                                    searchEngine: store.searchEngine,
+                                    aggressiveCache: store.aggressiveCache,
+                                    ruleLists: store.activeRuleLists
+                                )
+                                addressInput = item.url
+                                showHistorySheet = false
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.subheadline)
+                                        .lineLimit(1)
+                                    Text(item.url)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("History")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !store.history.isEmpty {
+                        Button("Clear", role: .destructive) {
+                            store.clearHistory()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { showHistorySheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
     private func shortcutEditorSheet(isNew: Bool) -> some View {
         NavigationStack {
             Form {
@@ -569,6 +760,7 @@ private struct WaBrowserActiveTabView: View {
 
     @Binding var addressInput: String
     @Binding var showTabsSheet: Bool
+    @Binding var showHistorySheet: Bool
     @Binding var showAddShortcut: Bool
     @Binding var editingShortcut: WaBrowserShortcut?
     @Binding var shortcutTitleInput: String
@@ -613,8 +805,8 @@ private struct WaBrowserActiveTabView: View {
                         .font(.footnote.weight(.semibold))
                 }
 
-                // Live Telemetry Strip (always visible: kbps + msgs + mode)
-                HStack(spacing: 10) {
+                // Live Telemetry Strip (always visible: kbps + msgs + active filters)
+                HStack(spacing: 8) {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(controller.stats.running ? Color.primary : Color.secondary.opacity(0.4))
@@ -629,6 +821,13 @@ private struct WaBrowserActiveTabView: View {
                     Text("\(controller.stats.messagesSent + controller.stats.messagesRecv) msgs")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
+                    if store.blockTrackers {
+                        Text("ADBLK")
+                            .font(.caption2.monospaced())
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.35), lineWidth: 1))
+                    }
                     if store.liteMode {
                         Text("LITE")
                             .font(.caption2.monospaced().weight(.bold))
@@ -698,6 +897,20 @@ private struct WaBrowserActiveTabView: View {
                         .frame(maxWidth: .infinity, minHeight: 40)
                 }
 
+                if !tab.isOnStartPage, let shareURL = URL(string: tab.urlText) {
+                    ShareLink(item: shareURL) {
+                        Image(systemName: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                } else {
+                    Button {
+                        showHistorySheet = true
+                    } label: {
+                        Image(systemName: "clock")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                }
+
                 Button {
                     store.liteMode.toggle()
                 } label: {
@@ -727,7 +940,7 @@ private struct WaBrowserActiveTabView: View {
                 .disabled(tab.isOnStartPage)
             }
             .foregroundStyle(Color.primary)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 4)
             .padding(.vertical, 2)
         }
         .onChange(of: tab.urlText) { _, newVal in
@@ -744,7 +957,7 @@ private struct WaBrowserActiveTabView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("WABROWSER")
+                    Text("WABROWSER · 0-RTT")
                         .font(.caption.monospaced().weight(.bold))
                     Text("Offline start page — 0 bytes sent until you open a link or search.")
                         .font(.caption)
@@ -763,6 +976,14 @@ private struct WaBrowserActiveTabView: View {
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                         Spacer()
+                        Button {
+                            showHistorySheet = true
+                        } label: {
+                            Label("History", systemImage: "clock")
+                                .font(.caption.monospaced())
+                        }
+                        .foregroundStyle(Color.primary)
+                        .padding(.trailing, 8)
                         Button {
                             shortcutTitleInput = ""
                             shortcutURLInput = ""
@@ -844,11 +1065,22 @@ private struct WaBrowserActiveTabView: View {
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
 
+                    Toggle(isOn: $store.blockTrackers) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Tracker-Only AdBlock")
+                                .font(.footnote.weight(.medium))
+                            Text("Blocks invisible ads/trackers inside WebKit (keeps 100% live JS & images)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.primary)
+
                     Toggle(isOn: $store.liteMode) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Lite Mode (Block Images/Video/Fonts)")
                                 .font(.footnote.weight(.medium))
-                            Text("Cuts page weight & WhatsApp messages by ~70-90%")
+                            Text("Optional extra savings when you only need fast text")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -909,7 +1141,7 @@ private struct WaBrowserActiveTabView: View {
             listenAddr: controller.listenAddr,
             searchEngine: store.searchEngine,
             aggressiveCache: store.aggressiveCache,
-            liteRuleList: store.activeLiteRuleList
+            ruleLists: store.activeRuleLists
         )
         addressInput = tab.urlText
     }

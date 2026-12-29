@@ -176,10 +176,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class _TcpStream:
-    def __init__(self, stream_id: int, chat_id: str, sock: socket.socket):
+    def __init__(self, stream_id: int, chat_id: str, sock: Optional[socket.socket] = None):
         self.stream_id = stream_id
         self.chat_id = chat_id
-        self.sock = sock
+        self.sock: Optional[socket.socket] = sock
         self.closed = False
         self.tx_seq = 0
         self.rx_next = 0
@@ -187,6 +187,33 @@ class _TcpStream:
         self.last_ack = 0
         self.lock = threading.Lock()
         self.last_active = time.time()
+
+    def _flush_rx_locked(self) -> None:
+        if self.sock is None or self.closed:
+            return
+        while self.rx_next in self.rx_buf:
+            chunk = self.rx_buf.pop(self.rx_next)
+            if chunk:
+                try:
+                    self.sock.sendall(chunk)
+                except OSError:
+                    self.closed = True
+                    return
+            self.last_ack = self.rx_next
+            self.rx_next = (self.rx_next + 1) & 0xFFFF
+
+    def attach_socket(self, sock: socket.socket) -> bool:
+        with self.lock:
+            if self.closed:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            self.sock = sock
+            self.last_active = time.time()
+            self._flush_rx_locked()
+            return not self.closed
 
     def write_ordered(self, seq: int, data: bytes) -> None:
         with self.lock:
@@ -196,16 +223,7 @@ class _TcpStream:
             if seq < self.rx_next or seq in self.rx_buf:
                 return
             self.rx_buf[seq] = data
-            while self.rx_next in self.rx_buf:
-                chunk = self.rx_buf.pop(self.rx_next)
-                if chunk:
-                    try:
-                        self.sock.sendall(chunk)
-                    except OSError:
-                        self.closed = True
-                        return
-                self.last_ack = self.rx_next
-                self.rx_next = (self.rx_next + 1) & 0xFFFF
+            self._flush_rx_locked()
 
     def next_seq(self) -> int:
         with self.lock:
@@ -218,10 +236,13 @@ class _TcpStream:
             if self.closed:
                 return
             self.closed = True
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+            s = self.sock
+            self.sock = None
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 class _ChatOutQueue:
@@ -314,9 +335,9 @@ class ExitNodeV2:
         allowed_chats: Optional[List[str]] = None,
         adblock: bool = True,
         interactive_ms: int = 50,
-        bulk_ms: int = 180,
-        pacer_burst: int = 4,
-        pacer_interval_s: float = 0.8,
+        bulk_ms: int = 220,
+        pacer_burst: int = 5,
+        pacer_interval_s: float = 0.6,
         stream_idle_s: float = 30.0,
     ):
         self.codec = codec
@@ -441,7 +462,9 @@ class ExitNodeV2:
             if sub.frame_type == wah2.TYPE_HTTP_REQ:
                 threading.Thread(target=self._handle_http_req, args=(chat_id, sub), daemon=True).start()
             elif sub.frame_type == wah2.TYPE_OPEN:
-                threading.Thread(target=self._handle_open, args=(chat_id, sub), daemon=True).start()
+                # Register pending stream synchronously so 0-RTT DATA(seq=0) in the same batch buffers cleanly
+                st = self._register_pending_stream(chat_id, sub.stream_id)
+                threading.Thread(target=self._handle_open, args=(chat_id, sub, st), daemon=True).start()
             elif sub.frame_type == wah2.TYPE_DATA:
                 self._handle_data(chat_id, sub)
             elif sub.frame_type == wah2.TYPE_CANCEL and sub.stream_id == 0:
@@ -508,19 +531,38 @@ class ExitNodeV2:
         payload = wah2.pack_http_res(status, resp_headers, resp_body, reason)
         self._enqueue_out(chat_id, wah2.Frame(wah2.TYPE_HTTP_RES, payload, frame.stream_id, 1, frame.seq, wah2.FLAG_FIN | wah2.FLAG_URGENT))
 
-    def _handle_open(self, chat_id: str, frame: wah2.Frame) -> None:
+    def _register_pending_stream(self, chat_id: str, stream_id: int) -> _TcpStream:
+        key = (chat_id, stream_id)
+        st = _TcpStream(stream_id, chat_id, sock=None)
+        with self._lock:
+            old = self._streams.pop(key, None)
+            self._streams[key] = st
+        if old:
+            old.close()
+        return st
+
+    def _handle_open(self, chat_id: str, frame: wah2.Frame, st: Optional[_TcpStream] = None) -> None:
         key = (chat_id, frame.stream_id)
+        if st is None:
+            st = self._register_pending_stream(chat_id, frame.stream_id)
         try:
             info = json.loads(frame.payload.decode("utf-8"))
             host = (info.get("host") or "").strip()
             port = int(info.get("port") or 443)
         except Exception:
+            with self._lock:
+                if self._streams.get(key) is st:
+                    self._streams.pop(key, None)
+            st.close()
             self._enqueue_out(chat_id, wah2.Frame(wah2.TYPE_CLOSE, b'{"reason":"bad_open"}', frame.stream_id, 0, frame.seq, wah2.FLAG_FIN | wah2.FLAG_URGENT))
             return
 
         if self.adblock and is_blocked_host(host):
             with self._lock:
+                if self._streams.get(key) is st:
+                    self._streams.pop(key, None)
                 self.stats["blocked_ads"] += 1
+            st.close()
             self._enqueue_out(chat_id, wah2.Frame(wah2.TYPE_CLOSE, b'{"reason":"adblock"}', frame.stream_id, 0, frame.seq, wah2.FLAG_FIN | wah2.FLAG_URGENT))
             return
 
@@ -528,17 +570,22 @@ class ExitNodeV2:
             sock = socket.create_connection((host, port), timeout=15)
             sock.settimeout(None)
         except OSError as exc:
+            with self._lock:
+                if self._streams.get(key) is st:
+                    self._streams.pop(key, None)
+            st.close()
             err_b = json.dumps({"reason": f"connect_failed:{exc}"}, separators=(",", ":")).encode("utf-8")
             self._enqueue_out(chat_id, wah2.Frame(wah2.TYPE_CLOSE, err_b, frame.stream_id, 0, frame.seq, wah2.FLAG_FIN | wah2.FLAG_URGENT))
             return
 
-        st = _TcpStream(frame.stream_id, chat_id, sock)
+        if not st.attach_socket(sock):
+            with self._lock:
+                if self._streams.get(key) is st:
+                    self._streams.pop(key, None)
+            return
+
         with self._lock:
-            old = self._streams.pop(key, None)
-            self._streams[key] = st
             self.stats["tcp_streams_opened"] += 1
-        if old:
-            old.close()
 
         # Ack OPEN with seq=0 WITHOUT consuming st.next_seq() so the first TYPE_DATA carries seq=0
         # (matching Go proxy.go writeOrderedStream which expects rxNext starting at 0).
@@ -547,24 +594,27 @@ class ExitNodeV2:
 
     def _tcp_pump(self, key: Tuple[str, int], st: _TcpStream) -> None:
         suppress_close = False
+        sock = st.sock
+        if sock is None:
+            return
         try:
             while not self._stop.is_set() and not st.closed:
-                rlist, _, _ = select.select([st.sock], [], [], 0.5)
+                rlist, _, _ = select.select([sock], [], [], 0.5)
                 if not rlist:
                     if self._stream_idle_s > 0 and (time.time() - st.last_active) > self._stream_idle_s:
                         break
                     continue
-                first = st.sock.recv(65536)
+                first = sock.recv(65536)
                 if not first:
                     break
                 # Opportunistically drain any immediately ready bytes up to 256 KB into one DATA frame
                 parts = [first]
                 total = len(first)
                 while total < 262144 and not st.closed:
-                    r2, _, _ = select.select([st.sock], [], [], 0.0)
+                    r2, _, _ = select.select([sock], [], [], 0.0)
                     if not r2:
                         break
-                    more = st.sock.recv(65536)
+                    more = sock.recv(65536)
                     if not more:
                         st.close()
                         break

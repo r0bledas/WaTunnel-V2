@@ -203,6 +203,29 @@ def main():
         ck, cp = wah2.pack_transport(codec.encode(close_f))
         node.handle_incoming(chat, ck, cp, msg_id="m5")
         print("[OK] Multiplexed TCP CONNECT OPEN/DATA/CLOSE echo passed")
+
+        # 4. 0-RTT single-batch OPEN + DATA(seq=0) arriving together
+        with got_lock:
+            got_frames.clear()
+        z_open = wah2.Frame(wah2.TYPE_OPEN, json.dumps({"host": "127.0.0.1", "port": echo_port, "mode": "connect"}).encode(), stream_id=21, seq=0, flags=wah2.FLAG_URGENT)
+        z_data = wah2.Frame(wah2.TYPE_DATA, b"zero-rtt-clienthello", stream_id=21, seq=0, flags=wah2.FLAG_URGENT)
+        zk, zp = wah2.pack_transport(codec.encode_batch([z_open, z_data], stream_id=0, seq=2, ack=0))
+        node.handle_incoming(chat, zk, zp, msg_id="m6")
+        deadline = time.time() + 4.0
+        z_echoed = b""
+        while time.time() < deadline:
+            with got_lock:
+                for f in got_frames:
+                    if f.stream_id == 21 and f.frame_type == wah2.TYPE_DATA:
+                        z_echoed += f.payload
+                if b"ECHO:zero-rtt-clienthello" in z_echoed:
+                    break
+            time.sleep(0.05)
+        assert b"ECHO:zero-rtt-clienthello" in z_echoed, f"Expected 0-RTT echo, got {z_echoed!r}"
+        z_close = wah2.Frame(wah2.TYPE_CLOSE, b"{}", stream_id=21, seq=1)
+        zck, zcp = wah2.pack_transport(codec.encode(z_close))
+        node.handle_incoming(chat, zck, zcp, msg_id="m7")
+        print("[OK] 0-RTT single-batch OPEN + DATA(seq=0) echo passed")
         print("[OK] ExitNodeV2 stats:", node.stats)
     finally:
         node.close()

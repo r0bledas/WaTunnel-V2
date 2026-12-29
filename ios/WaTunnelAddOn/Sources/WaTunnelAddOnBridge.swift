@@ -92,6 +92,9 @@ final class WaTunnelAddOnController: ObservableObject {
     @Published var phoneNumber: String {
         didSet { UserDefaults.standard.set(phoneNumber, forKey: "WaTunnelV2.phoneNumber") }
     }
+    @Published var autoStart: Bool {
+        didSet { UserDefaults.standard.set(autoStart, forKey: "WaTunnelV2.autoStart") }
+    }
     @Published var statusLine = "Idle"
     @Published var isTesting = false
     @Published var testResultText = ""
@@ -104,6 +107,15 @@ final class WaTunnelAddOnController: ObservableObject {
         self.targetJID = ud.string(forKey: "WaTunnelV2.targetJID") ?? ""
         self.hmacSecret = ud.string(forKey: "WaTunnelV2.hmacSecret") ?? ""
         self.phoneNumber = ud.string(forKey: "WaTunnelV2.phoneNumber") ?? ""
+        self.autoStart = ud.bool(forKey: "WaTunnelV2.autoStart")
+        if self.autoStart {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if let self, !self.stats.running {
+                    self.start()
+                }
+            }
+        }
     }
 
     func start() {
@@ -292,6 +304,11 @@ struct WaTunnelAddOnView: View {
                             .background(Color.primary.opacity(0.04))
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.18), lineWidth: 1))
                     }
+                    Toggle(isOn: $controller.autoStart) {
+                        Text("Auto-Start on Open")
+                            .font(.footnote.monospaced())
+                    }
+                    .tint(.primary)
                 }
 
                 Button {

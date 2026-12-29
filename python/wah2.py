@@ -139,6 +139,7 @@ class Codec:
         self.secret = secret
         self.dict_bytes = dict_bytes
         self.level = level
+        self._zstd_lock = threading.Lock()
         self._zdict = zstd.ZstdCompressionDict(dict_bytes) if dict_bytes else None
         self._cctx_plain = zstd.ZstdCompressor(level=level)
         self._dctx_plain = zstd.ZstdDecompressor()
@@ -158,12 +159,13 @@ class Codec:
             best = payload
             best_flags = flags
             # Prefer dictionary compression when available (big wins on small/medium payloads <= 64 KB)
-            if self._cctx_dict is not None and len(payload) <= 65536:
-                comp_d = self._cctx_dict.compress(payload)
-                if len(comp_d) < len(best):
-                    best = comp_d
-                    best_flags = flags | FLAG_ZSTD | FLAG_DICT
-            comp_p = self._cctx_plain.compress(payload)
+            with self._zstd_lock:
+                if self._cctx_dict is not None and len(payload) <= 65536:
+                    comp_d = self._cctx_dict.compress(payload)
+                    if len(comp_d) < len(best):
+                        best = comp_d
+                        best_flags = flags | FLAG_ZSTD | FLAG_DICT
+                comp_p = self._cctx_plain.compress(payload)
             if len(comp_p) < len(best):
                 best = comp_p
                 best_flags = flags | FLAG_ZSTD
@@ -204,8 +206,9 @@ class Codec:
             else:
                 dctx = self._dctx_plain
             # Use stream_reader so frames emitted without content-size headers (e.g. Go klauspost zstd) decode cleanly
-            with dctx.stream_reader(io.BytesIO(payload)) as reader:
-                payload = reader.read()
+            with self._zstd_lock:
+                with dctx.stream_reader(io.BytesIO(payload)) as reader:
+                    payload = reader.read()
 
         return Frame(
             frame_type=ftype,
